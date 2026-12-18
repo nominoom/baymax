@@ -1,20 +1,25 @@
 """OpenAI (ChatGPT) Client, Tiered Cost Calculator, $10/mo Budget Enforcer & Streaming Inference Engine."""
 import asyncio
+import hashlib
 import json
 import time
 from datetime import datetime, timezone
 from typing import Any, AsyncGenerator, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
+import httpx
+from sqlalchemy import case, func
 from sqlalchemy.orm import Session
 
 from backend.core.config import logger, settings
+from backend.core.settings_cache import get_cached_setting
 from backend.db.database import ApiUsageLog, AppSetting, utc_now
 from backend.security.credentials import delete_secret, get_secret, redact_secrets, store_secret
 from backend.services.notifications import create_notification
 
 OPENAI_KEYRING_KEY = "openai_api_key"
 DEFAULT_OPENAI_MODEL = "gpt-5.4-mini"
+DEFAULT_PROMPT_CACHE_KEY = "baymax-agent-v1"
 
 OPENAI_SUPPORTED_MODELS: List[str] = [
     "gpt-5.4-mini",
@@ -44,6 +49,7 @@ OPENAI_PRICING_PER_M: Dict[str, Dict[str, float]] = {
     "gpt-4o-mini": {"input": 0.15, "cached": 0.075, "output": 0.60},
     "gpt-4o": {"input": 2.50, "cached": 1.25, "output": 10.00},
     "o4-mini": {"input": 1.10, "cached": 0.275, "output": 4.40},
+    "text-embedding-3-small": {"input": 0.02, "cached": 0.02, "output": 0.0},
 }
 
 COST_DISCLAIMER = (
@@ -57,13 +63,7 @@ class BudgetExceededError(PermissionError):
 
 
 def _get_setting(db: Session, key: str, default: Any) -> Any:
-    row = db.query(AppSetting).filter(AppSetting.key == key).first()
-    if not row:
-        return default
-    try:
-        return json.loads(row.value_json)
-    except Exception:
-        return default
+    return get_cached_setting(db, key, default)
 
 
 def is_openai_model(model_name: Optional[str]) -> bool:
@@ -116,45 +116,75 @@ def has_openai_api_key() -> bool:
 
 def get_budget_summary(db: Session) -> Dict[str, Any]:
     now_local = datetime.now(ZoneInfo(settings.timezone))
-    month_start_utc = now_local.replace(day=1, hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
-    day_start_utc = now_local.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+    month_start_naive = (
+        now_local.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        .astimezone(timezone.utc)
+        .replace(tzinfo=None)
+    )
+    day_start_naive = (
+        now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+        .astimezone(timezone.utc)
+        .replace(tzinfo=None)
+    )
 
     monthly_limit = float(_get_setting(db, "monthly_budget_usd", 10.0))
     warning_usd = float(_get_setting(db, "budget_warning_usd", 8.0))
     hard_cutoff = bool(_get_setting(db, "hard_budget_cutoff_enabled", True))
     active_model = str(_get_setting(db, "selected_model", DEFAULT_OPENAI_MODEL))
 
-    rows = (
-        db.query(ApiUsageLog)
-        .filter(ApiUsageLog.created_at >= month_start_utc.replace(tzinfo=None))
-        .all()
+    agg = (
+        db.query(
+            func.count(ApiUsageLog.id),
+            func.coalesce(func.sum(ApiUsageLog.estimated_cost_usd), 0.0),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (ApiUsageLog.created_at >= day_start_naive, ApiUsageLog.estimated_cost_usd),
+                        else_=0.0,
+                    )
+                ),
+                0.0,
+            ),
+            func.coalesce(func.sum(ApiUsageLog.input_tokens), 0),
+            func.coalesce(func.sum(ApiUsageLog.output_tokens), 0),
+            func.coalesce(func.sum(ApiUsageLog.cache_read_tokens), 0),
+            func.coalesce(func.sum(ApiUsageLog.cache_write_tokens), 0),
+        )
+        .filter(ApiUsageLog.created_at >= month_start_naive)
+        .first()
     )
 
-    monthly_cost = 0.0
-    daily_cost = 0.0
-    in_tok = 0
-    out_tok = 0
-    cache_read_tok = 0
-    cache_write_tok = 0
+    req_count = int(agg[0] or 0) if agg else 0
+    monthly_cost = float(agg[1] or 0.0) if agg else 0.0
+    daily_cost = float(agg[2] or 0.0) if agg else 0.0
+    in_tok = int(agg[3] or 0) if agg else 0
+    out_tok = int(agg[4] or 0) if agg else 0
+    cache_read_tok = int(agg[5] or 0) if agg else 0
+    cache_write_tok = int(agg[6] or 0) if agg else 0
 
-    for r in rows:
-        row_cost = float(r.estimated_cost_usd or 0.0)
-        monthly_cost += row_cost
-        in_tok += int(r.input_tokens or 0)
-        out_tok += int(r.output_tokens or 0)
-        cache_read_tok += int(r.cache_read_tokens or 0)
-        cache_write_tok += int(r.cache_write_tokens or 0)
-
-        cdt = r.created_at
-        if cdt:
-            if cdt.tzinfo is None:
-                cdt = cdt.replace(tzinfo=timezone.utc)
-            if cdt >= day_start_utc:
-                daily_cost += row_cost
-
-    req_count = len(rows)
     avg_cost = (monthly_cost / req_count) if req_count > 0 else 0.0
     remaining = max(0.0, monthly_limit - monthly_cost)
+    cache_hit_rate = round(min(100.0, (cache_read_tok / in_tok) * 100.0), 1) if in_tok > 0 else 0.0
+
+    feature_rows = (
+        db.query(
+            ApiUsageLog.usage_feature,
+            func.coalesce(func.sum(ApiUsageLog.estimated_cost_usd), 0.0),
+        )
+        .filter(ApiUsageLog.created_at >= month_start_naive)
+        .group_by(ApiUsageLog.usage_feature)
+        .all()
+    )
+    by_feature: Dict[str, float] = {
+        "chat": 0.0,
+        "voice": 0.0,
+        "routines": 0.0,
+        "memory_extraction": 0.0,
+        "embeddings": 0.0,
+    }
+    for feat, fcost in feature_rows:
+        key = str(feat or "chat")
+        by_feature[key] = round(float(fcost or 0.0), 6)
 
     return {
         "provider": "openai",
@@ -171,6 +201,7 @@ def get_budget_summary(db: Session) -> Dict[str, Any]:
         "cutoff_reached": hard_cutoff and monthly_cost >= monthly_limit,
         "request_count": req_count,
         "avg_request_cost_usd": round(avg_cost, 6),
+        "cache_hit_rate_percent": cache_hit_rate,
         "tokens": {
             "input": in_tok,
             "output": out_tok,
@@ -178,8 +209,66 @@ def get_budget_summary(db: Session) -> Dict[str, Any]:
             "cache_write": cache_write_tok,
         },
         "pricing_per_m": OPENAI_PRICING_PER_M,
+        "background_budget": get_background_budget_summary(db),
+        "by_feature": by_feature,
         "disclaimer": COST_DISCLAIMER,
     }
+
+
+def get_background_budget_summary(db: Session) -> Dict[str, Any]:
+    """Compute monthly spend for unattended background routines/triggers against their separate cap."""
+    now_local = datetime.now(ZoneInfo(settings.timezone))
+    month_start_naive = (
+        now_local.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        .astimezone(timezone.utc)
+        .replace(tzinfo=None)
+    )
+    bg_limit = float(_get_setting(db, "background_routine_monthly_budget_usd", 2.0))
+    agg = (
+        db.query(
+            func.count(ApiUsageLog.id),
+            func.coalesce(func.sum(ApiUsageLog.estimated_cost_usd), 0.0),
+        )
+        .filter(
+            ApiUsageLog.created_at >= month_start_naive,
+            ApiUsageLog.usage_source == "background",
+        )
+        .first()
+    )
+    bg_reqs = int(agg[0] or 0) if agg else 0
+    bg_spent = float(agg[1] or 0.0) if agg else 0.0
+    return {
+        "monthly_limit_usd": round(bg_limit, 2),
+        "monthly_spent_usd": round(bg_spent, 5),
+        "remaining_usd": round(max(0.0, bg_limit - bg_spent), 5),
+        "cutoff_reached": bg_limit <= 0 or bg_spent >= bg_limit,
+        "request_count": bg_reqs,
+    }
+
+
+def enforce_background_budget_limit(db: Session) -> Dict[str, Any]:
+    """Enforce both the global monthly budget and the capped background routine sub-budget."""
+    enforce_budget_limit(db)
+    bg = get_background_budget_summary(db)
+    if bg["cutoff_reached"]:
+        month_key = datetime.now(ZoneInfo(settings.timezone)).strftime("%Y-%m")
+        create_notification(
+            category="budget",
+            title=f"Background Routine Budget Reached (${bg['monthly_limit_usd']:.2f})",
+            message=(
+                f"Background routines spent ${bg['monthly_spent_usd']:.4f} of their "
+                f"${bg['monthly_limit_usd']:.2f} monthly sub-budget. Interactive chat budget remains protected."
+            ),
+            severity="warning",
+            dedupe_key=f"bg_budget_cutoff_{month_key}",
+            source_type="budget",
+            db=db,
+        )
+        raise BudgetExceededError(
+            f"Background routine monthly sub-budget reached (${bg['monthly_spent_usd']:.4f} / ${bg['monthly_limit_usd']:.2f}). "
+            "Interactive chat budget is unaffected."
+        )
+    return bg
 
 
 def enforce_budget_limit(db: Session) -> Dict[str, Any]:
@@ -225,6 +314,8 @@ def record_openai_usage(
     task_id: Optional[str] = None,
     conversation_id: Optional[str] = None,
     status: str = "completed",
+    usage_source: str = "interactive",
+    usage_feature: str = "chat",
 ) -> ApiUsageLog:
     cost = calculate_openai_cost(model, input_tokens, output_tokens, cached_tokens=cached_tokens)
     entry = ApiUsageLog(
@@ -240,6 +331,8 @@ def record_openai_usage(
         prompt_tier="openai",
         duration_ms=duration_ms,
         status=status,
+        usage_source=usage_source or "interactive",
+        usage_feature=usage_feature or "chat",
     )
     db.add(entry)
     db.commit()
@@ -247,11 +340,20 @@ def record_openai_usage(
     return entry
 
 
+def _estimate_prompt_tokens(messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]] = None) -> int:
+    msg_chars = sum(len(str(m.get("content") or "")) for m in messages)
+    tool_chars = len(json.dumps(tools, default=str)) if tools else 0
+    return max(16, (msg_chars + tool_chars) // 4)
+
+
 class OpenAIEngine:
-    """Async streaming OpenAI ChatGPT engine with budget enforcement & tool calling."""
+    """Async streaming OpenAI ChatGPT engine with pooled client, budget enforcement & tool calling."""
 
     def __init__(self) -> None:
         self._active_streams: Dict[str, asyncio.Event] = {}
+        self._client: Optional[Any] = None
+        self._client_key_hash: Optional[str] = None
+        self._client_timeout: Optional[float] = None
         self.last_status: Dict[str, Any] = {
             "connected": False,
             "model": DEFAULT_OPENAI_MODEL,
@@ -269,6 +371,51 @@ class OpenAIEngine:
             "error": None,
             "timestamp": None,
         }
+
+    async def get_client(self, api_key: str, timeout_seconds: float = 60.0) -> Any:
+        """Return a reused, connection-pooled AsyncOpenAI client; recreate only if key or timeout changes."""
+        key_hash = hashlib.sha256(api_key.encode("utf-8")).hexdigest()
+        norm_timeout = max(5.0, float(timeout_seconds or 60.0))
+        if (
+            self._client is not None
+            and self._client_key_hash == key_hash
+            and self._client_timeout == norm_timeout
+        ):
+            return self._client
+
+        if self._client is not None:
+            try:
+                await self._client.close()
+            except Exception:
+                pass
+            self._client = None
+
+        import openai
+
+        http_client = httpx.AsyncClient(
+            timeout=httpx.Timeout(norm_timeout, connect=10.0),
+            limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+        )
+        self._client = openai.AsyncOpenAI(
+            api_key=api_key,
+            timeout=httpx.Timeout(norm_timeout, connect=10.0),
+            max_retries=2,
+            http_client=http_client,
+        )
+        self._client_key_hash = key_hash
+        self._client_timeout = norm_timeout
+        return self._client
+
+    async def close(self) -> None:
+        """Close the pooled AsyncOpenAI client cleanly on FastAPI lifespan shutdown."""
+        if self._client is not None:
+            try:
+                await self._client.close()
+            except Exception:
+                pass
+            self._client = None
+            self._client_key_hash = None
+            self._client_timeout = None
 
     def cancel_stream(self, stream_id: str) -> bool:
         ev = self._active_streams.get(stream_id)
@@ -299,9 +446,8 @@ class OpenAIEngine:
             return {**self.last_status, "api_key_configured": False, "budget": get_budget_summary(db)}
 
         enforce_budget_limit(db)
-        import openai
-
-        client = openai.AsyncOpenAI(api_key=api_key, timeout=20.0)
+        req_timeout = float(_get_setting(db, "openai_timeout_seconds", 60.0))
+        client = await self.get_client(api_key, timeout_seconds=req_timeout)
         t0 = time.perf_counter()
         try:
             kwargs: Dict[str, Any] = {
@@ -348,8 +494,6 @@ class OpenAIEngine:
                 "checked_at": utc_now().isoformat(),
             }
             return {**self.last_status, "api_key_configured": True, "budget": get_budget_summary(db)}
-        finally:
-            await client.close()
 
     async def stream_turn(
         self,
@@ -363,9 +507,15 @@ class OpenAIEngine:
         task_id: Optional[str] = None,
         conversation_id: Optional[str] = None,
         reasoning_effort: Optional[str] = None,
+        prompt_cache_key: str = DEFAULT_PROMPT_CACHE_KEY,
+        usage_source: str = "interactive",
+        usage_feature: str = "chat",
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """Execute one streaming OpenAI Chat Completions turn with tool calling & budget accounting."""
-        enforce_budget_limit(db)
+        if usage_source == "background":
+            enforce_background_budget_limit(db)
+        else:
+            enforce_budget_limit(db)
 
         api_key = get_openai_api_key()
         if not api_key:
@@ -375,14 +525,12 @@ class OpenAIEngine:
             }
             return
 
-        import openai
-
         cancel_event = asyncio.Event()
         sid = stream_id or f"openai_{id(cancel_event)}"
         self._active_streams[sid] = cancel_event
 
         req_timeout = float(_get_setting(db, "openai_timeout_seconds", 60.0))
-        client = openai.AsyncOpenAI(api_key=api_key, timeout=req_timeout)
+        client = await self.get_client(api_key, timeout_seconds=req_timeout)
         t_start = time.perf_counter()
         ttft_ms: Optional[int] = None
         text_parts: List[str] = []
@@ -390,6 +538,7 @@ class OpenAIEngine:
         in_t = 0
         out_t = 0
         cached_t = 0
+        usage_recorded = False
 
         is_reasoning_model = model.lower().startswith(("o1", "o3", "o4", "gpt-5", "gpt-6"))
         kwargs: Dict[str, Any] = {
@@ -398,6 +547,8 @@ class OpenAIEngine:
             "stream": True,
             "stream_options": {"include_usage": True},
         }
+        if prompt_cache_key:
+            kwargs["prompt_cache_key"] = prompt_cache_key
         if is_reasoning_model:
             kwargs["max_completion_tokens"] = max_tokens
             if reasoning_effort and not model.lower().startswith("o1"):
@@ -413,10 +564,36 @@ class OpenAIEngine:
             kwargs["tools"] = tools
             kwargs["tool_choice"] = "auto"
 
+        def _record_partial_or_final_usage(status_label: str) -> ApiUsageLog:
+            nonlocal in_t, out_t, cached_t, usage_recorded
+            duration_ms_now = int((time.perf_counter() - t_start) * 1000)
+            est_in = in_t
+            est_out = out_t
+            if est_in == 0 and est_out == 0:
+                partial_text = "".join(text_parts)
+                est_in = _estimate_prompt_tokens(messages, tools)
+                est_out = max(0, len(partial_text) // 4) if partial_text else 0
+            usage_recorded = True
+            return record_openai_usage(
+                db=db,
+                model=model,
+                input_tokens=est_in,
+                output_tokens=est_out,
+                cached_tokens=cached_t,
+                duration_ms=duration_ms_now,
+                task_id=task_id,
+                conversation_id=conversation_id,
+                status=status_label,
+                usage_source=usage_source,
+                usage_feature=usage_feature,
+            )
+
         try:
             stream = await client.chat.completions.create(**kwargs)
             async for chunk in stream:
                 if cancel_event.is_set():
+                    if not usage_recorded:
+                        _record_partial_or_final_usage("cancelled")
                     yield {"type": "cancelled"}
                     return
 
@@ -459,19 +636,14 @@ class OpenAIEngine:
             full_text = "".join(text_parts)
             if in_t == 0 and out_t == 0 and full_text:
                 out_t = max(1, len(full_text) // 4)
-                in_t = max(50, sum(len(str(m.get("content", ""))) for m in messages) // 4)
+                in_t = _estimate_prompt_tokens(messages, tools)
 
-            usage_row = record_openai_usage(
-                db=db,
-                model=model,
-                input_tokens=in_t,
-                output_tokens=out_t,
-                cached_tokens=cached_t,
-                duration_ms=duration_ms,
-                task_id=task_id,
-                conversation_id=conversation_id,
-                status="completed",
-            )
+            usage_row = _record_partial_or_final_usage("completed")
+            if cached_t > 0 or in_t > 0:
+                hit_pct = round((cached_t / in_t) * 100.0, 1) if in_t > 0 else 0.0
+                logger.debug(
+                    f"OpenAI turn usage ({model}): in={in_t}, cached={cached_t} ({hit_pct}%), out={out_t}, ms={duration_ms}"
+                )
             tps = round((out_t / max(0.05, duration_ms / 1000.0)), 1) if out_t else None
             self.last_status = {
                 "connected": True,
@@ -532,6 +704,11 @@ class OpenAIEngine:
             raise
         except Exception as exc:
             err = redact_secrets(str(exc))
+            if not usage_recorded:
+                try:
+                    _record_partial_or_final_usage("error")
+                except Exception:
+                    pass
             self.last_status = {
                 "connected": False,
                 "model": model,
@@ -542,7 +719,6 @@ class OpenAIEngine:
             yield {"type": "error", "error": err}
         finally:
             self._active_streams.pop(sid, None)
-            await client.close()
 
 
 openai_engine = OpenAIEngine()

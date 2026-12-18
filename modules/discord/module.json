@@ -1,0 +1,241 @@
+{
+  "id": "discord",
+  "name": "Discord Server Manager",
+  "version": "0.1.0",
+  "api_version": "1",
+  "description": "General-purpose Discord server-management bot (moderation, automod, anti-raid, roles, tickets, leveling, welcome, logging, notifiers, dashboard) running standalone or plugged into Baymax.",
+  "icon": "message-square",
+  "entrypoint": {
+    "module": "baymax_discord",
+    "venv": ".venv",
+    "default_port": 8431,
+    "health_path": "/module/v1/health"
+  },
+  "capabilities": [
+    "moderation",
+    "automod",
+    "antiraid",
+    "verification",
+    "roles",
+    "tickets",
+    "applications",
+    "leveling",
+    "economy",
+    "welcome",
+    "logging",
+    "custom_commands",
+    "utility",
+    "notifiers",
+    "ai_assistant",
+    "minecraft_bridge",
+    "dashboard"
+  ],
+  "ui": {
+    "entry": "/dashboard/",
+    "nav_label": "Discord"
+  },
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "enable_members_intent": {
+        "type": "boolean",
+        "default": false,
+        "title": "Enable Server Members Intent"
+      },
+      "enable_message_content_intent": {
+        "type": "boolean",
+        "default": false,
+        "title": "Enable Message Content Intent"
+      },
+      "use_sharding": {
+        "type": "boolean",
+        "default": false,
+        "title": "Use AutoShardedBot"
+      },
+      "message_cache_retention_days": {
+        "type": "integer",
+        "default": 7,
+        "minimum": 1,
+        "maximum": 30,
+        "title": "Message Cache Retention (Days)"
+      },
+      "owner_console_enabled": {
+        "type": "boolean",
+        "default": false,
+        "title": "Enable Owner Console (Baymax Mode Only)"
+      },
+      "owner_discord_ids": {
+        "type": "array",
+        "items": { "type": "string" },
+        "default": [],
+        "title": "Owner Discord User IDs"
+      }
+    }
+  },
+  "tools": [
+    {
+      "id": "list_guilds",
+      "name": "List Discord Servers",
+      "description": "List all Discord servers (guilds) the bot is currently connected to, including member count and basic status. WHEN: owner asks which Discord servers Baymax manages. NOT: for detailed server metrics use discord.server_overview. Params: none. Returns: {guilds: [{id, name, member_count}]}.",
+      "permission_level": "read_only",
+      "side_effect_class": "none",
+      "timeout_seconds": 10,
+      "parameters": { "type": "object", "properties": {}, "required": [] }
+    },
+    {
+      "id": "server_overview",
+      "name": "Discord Server Overview",
+      "description": "Get health, member count, open ticket count, recent mod action count, and active raid-mode status for a specific Discord server. WHEN: owner asks for a server status summary. Params: guild_id (string). Returns: {guild_id, name, member_count, open_tickets, recent_mod_actions, raid_mode}.",
+      "permission_level": "read_only",
+      "side_effect_class": "none",
+      "timeout_seconds": 10,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "guild_id": { "type": "string", "description": "Discord guild (server) ID." }
+        },
+        "required": ["guild_id"]
+      }
+    },
+    {
+      "id": "recent_mod_actions",
+      "name": "Recent Discord Mod Actions",
+      "description": "List recent moderation cases for a Discord server. WHEN: owner asks what moderation actions happened recently. Params: guild_id, limit (default 10). Returns: {cases: []}.",
+      "permission_level": "read_only",
+      "side_effect_class": "none",
+      "timeout_seconds": 10,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "guild_id": { "type": "string" },
+          "limit": { "type": "integer", "default": 10 }
+        },
+        "required": ["guild_id"]
+      }
+    },
+    {
+      "id": "search_cases",
+      "name": "Search Discord Mod Cases",
+      "description": "Search moderation cases by target user ID or reason keyword. Params: guild_id, query. Returns: {cases: []}.",
+      "permission_level": "read_only",
+      "side_effect_class": "none",
+      "timeout_seconds": 10,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "guild_id": { "type": "string" },
+          "query": { "type": "string" }
+        },
+        "required": ["guild_id"]
+      }
+    },
+    {
+      "id": "list_open_tickets",
+      "name": "List Open Discord Tickets",
+      "description": "List currently open support tickets in a Discord server. Params: guild_id. Returns: {tickets: []}.",
+      "permission_level": "read_only",
+      "side_effect_class": "none",
+      "timeout_seconds": 10,
+      "parameters": {
+        "type": "object",
+        "properties": { "guild_id": { "type": "string" } },
+        "required": ["guild_id"]
+      }
+    },
+    {
+      "id": "ticket_summary",
+      "name": "Summarize Discord Ticket",
+      "description": "Get metadata and summary for a specific Discord ticket number. Params: guild_id, ticket_number. Returns: {ticket}.",
+      "permission_level": "read_only",
+      "side_effect_class": "none",
+      "timeout_seconds": 10,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "guild_id": { "type": "string" },
+          "ticket_number": { "type": "integer" }
+        },
+        "required": ["guild_id", "ticket_number"]
+      }
+    },
+    {
+      "id": "send_announcement",
+      "name": "Send Discord Announcement",
+      "description": "Post an announcement message to a Discord channel (Protected: requires explicit owner confirmation). Params: guild_id, channel_id, content.",
+      "permission_level": "approval_required",
+      "side_effect_class": "external_write",
+      "timeout_seconds": 15,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "guild_id": { "type": "string" },
+          "channel_id": { "type": "string" },
+          "content": { "type": "string" }
+        },
+        "required": ["guild_id", "channel_id", "content"]
+      }
+    },
+    {
+      "id": "moderate_member",
+      "name": "Moderate Discord Member",
+      "description": "Execute a moderation action (warn/timeout/kick/ban) via ActionExecutor (Protected: requires explicit owner confirmation). Params: guild_id, target_user_id, action_type, reason.",
+      "permission_level": "approval_required",
+      "side_effect_class": "external_write",
+      "timeout_seconds": 15,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "guild_id": { "type": "string" },
+          "target_user_id": { "type": "string" },
+          "action_type": { "type": "string" },
+          "reason": { "type": "string" }
+        },
+        "required": ["guild_id", "target_user_id", "action_type", "reason"]
+      }
+    },
+    {
+      "id": "toggle_raid_mode",
+      "name": "Toggle Discord Raid Mode",
+      "description": "Enable or disable raid mode on a Discord server (Protected: requires explicit owner confirmation). Params: guild_id, enabled.",
+      "permission_level": "approval_required",
+      "side_effect_class": "external_write",
+      "timeout_seconds": 10,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "guild_id": { "type": "string" },
+          "enabled": { "type": "boolean" }
+        },
+        "required": ["guild_id", "enabled"]
+      }
+    },
+    {
+      "id": "close_ticket",
+      "name": "Close Discord Ticket",
+      "description": "Close an open Discord ticket and archive its transcript (Protected: requires explicit owner confirmation). Params: guild_id, ticket_number, reason.",
+      "permission_level": "approval_required",
+      "side_effect_class": "external_write",
+      "timeout_seconds": 15,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "guild_id": { "type": "string" },
+          "ticket_number": { "type": "integer" },
+          "reason": { "type": "string" }
+        },
+        "required": ["guild_id", "ticket_number"]
+      }
+    }
+  ],
+  "events": [
+    "raid_detected",
+    "automod_high_severity",
+    "ticket_opened",
+    "ticket_escalated",
+    "ticket_closed",
+    "member_report",
+    "mod_action",
+    "server_error",
+    "daily_digest"
+  ]
+}

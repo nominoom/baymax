@@ -4,13 +4,14 @@ import pytest
 
 from backend.api.main import app
 from backend.db.database import init_db
+from backend.security.credentials import get_or_create_api_token
 
 
 @pytest.mark.asyncio
 async def test_health_endpoint():
     init_db()
     from httpx import ASGITransport, AsyncClient
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8420", headers={"Authorization": f"Bearer {get_or_create_api_token()}"}) as client:
         res = await client.get("/api/health")
         assert res.status_code == 200
         data = res.json()
@@ -24,7 +25,7 @@ async def test_health_endpoint():
 @pytest.mark.asyncio
 async def test_dashboard_overview():
     from httpx import ASGITransport, AsyncClient
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8420", headers={"Authorization": f"Bearer {get_or_create_api_token()}"}) as client:
         res = await client.get("/api/dashboard")
         assert res.status_code == 200
         data = res.json()
@@ -37,7 +38,7 @@ async def test_dashboard_overview():
 @pytest.mark.asyncio
 async def test_conversation_lifecycle_and_search():
     from httpx import ASGITransport, AsyncClient
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8420", headers={"Authorization": f"Bearer {get_or_create_api_token()}"}) as client:
         res = await client.post("/api/conversations", json={"title": "EECS 482 Operating Systems Study", "model": "qwen3:4b"})
         assert res.status_code == 200
         conv = res.json()
@@ -61,7 +62,7 @@ async def test_conversation_lifecycle_and_search():
 @pytest.mark.asyncio
 async def test_memory_crud_and_filtering():
     from httpx import ASGITransport, AsyncClient
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8420", headers={"Authorization": f"Bearer {get_or_create_api_token()}"}) as client:
         create_res = await client.post(
             "/api/memories",
             json={
@@ -95,7 +96,7 @@ async def test_memory_crud_and_filtering():
 @pytest.mark.asyncio
 async def test_automations_and_canvas_truthfulness():
     from httpx import ASGITransport, AsyncClient
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8420", headers={"Authorization": f"Bearer {get_or_create_api_token()}"}) as client:
         auto_res = await client.get("/api/automations")
         assert auto_res.status_code == 200
         tasks = auto_res.json()["tasks"]
@@ -112,7 +113,7 @@ async def test_automations_and_canvas_truthfulness():
 @pytest.mark.asyncio
 async def test_tool_permissions_and_approval_workflow():
     from httpx import ASGITransport, AsyncClient
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8420", headers={"Authorization": f"Bearer {get_or_create_api_token()}"}) as client:
         restricted_res = await client.post(
             "/api/tools/invoke",
             json={"tool_id": "system.shell_exec", "parameters": {"command": "whoami"}, "reason": "Test restriction"},
@@ -148,7 +149,7 @@ async def test_tool_permissions_and_approval_workflow():
 @pytest.mark.asyncio
 async def test_settings_persistence():
     from httpx import ASGITransport, AsyncClient
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8420", headers={"Authorization": f"Bearer {get_or_create_api_token()}"}) as client:
         get_res = await client.get("/api/settings")
         assert get_res.status_code == 200
         initial = get_res.json()

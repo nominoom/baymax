@@ -46,7 +46,7 @@ from backend.db.database import (
     ToolActionApproval,
     init_db,
 )
-from backend.security.credentials import redact_secrets
+from backend.security.credentials import get_or_create_api_token, redact_secrets
 
 
 def _restore_settings_and_key(prev_key: str | None, prev_budget: float, prev_warn: float, prev_cutoff: bool):
@@ -147,7 +147,7 @@ async def test_budget_warning_hard_cutoff_and_local_fallback():
 
     test_log_ids: list[str] = []
     try:
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8420", headers={"Authorization": f"Bearer {get_or_create_api_token()}"}) as client:
             key_res = await client.post("/api/ai/openai/key", json={"api_key": "sk-proj-mocked-budget-key-123456"})
             assert key_res.status_code == 200
             assert key_res.json()["api_key_configured"] is True
@@ -315,7 +315,7 @@ async def test_openai_agent_loop_real_file_ops_recycle_protected_approval_and_em
                 return None
 
         with patch("openai.AsyncOpenAI", return_value=_FakeOpenAI()):
-            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8420", headers={"Authorization": f"Bearer {get_or_create_api_token()}"}) as client:
                 c_res = await client.post("/api/conversations", json={"title": "ChatGPT Agent Test", "model": DEFAULT_OPENAI_MODEL})
                 assert c_res.status_code == 200
                 conv_id = c_res.json()["id"]

@@ -93,6 +93,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
     id: string;
     tool_id: string;
     tool_name: string;
+    reason?: string;
+    taint_escalated?: boolean;
     parameters?: Record<string, any>;
     task_id?: string;
   } | null>(null);
@@ -329,6 +331,15 @@ export const HomeView: React.FC<HomeViewProps> = ({
             }
           } else if (msg.type === 'voice_tool_event' && msg.event?.summary) {
             setActiveAgentSteps((prev) => [...prev.slice(-3), String(msg.event.summary)]);
+          } else if (msg.type === 'voice_ack' && msg.text) {
+            if (!quickResponseTextRef.current && ttsPlayerRef.current) {
+              ttsPlayerRef.current.speakOneShot(String(msg.text)).catch(() => {});
+            }
+          } else if (msg.type === 'voice_approval_prompt' && msg.text) {
+            if (msg.approval) setPendingApproval(msg.approval);
+            if (ttsPlayerRef.current) {
+              ttsPlayerRef.current.speakOneShot(String(msg.text)).catch(() => {});
+            }
           } else if (msg.type === 'voice_tool_approval' && msg.approval) {
             setPendingApproval(msg.approval);
           } else if (msg.type === 'voice_response_done') {
@@ -925,40 +936,49 @@ export const HomeView: React.FC<HomeViewProps> = ({
             )}
 
             {pendingApproval && (
-              <div className="flex flex-wrap items-center justify-center gap-3 text-[11px] border-b border-[var(--border-subtle)] pb-1.5">
-                <span className="os-mono text-[var(--status-warn)]">Protected Action:</span>
-                <span className="text-[var(--text-primary)] truncate max-w-xs">
-                  {pendingApproval.tool_name} ({pendingApproval.tool_id})
-                </span>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const res: any = await api.decideToolApproval(pendingApproval.id, true);
-                    setPendingApproval(null);
-                    if (res?.agent_resume?.response) {
-                      setQuickResponseText(res.agent_resume.response);
-                    }
-                    onTransientSuccess();
-                    onRefreshTelemetry();
-                  }}
-                  className="os-mono underline flex items-center gap-0.5 text-[var(--text-primary)]"
-                >
-                  <Check className="w-3 h-3" /> Confirm
-                </button>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const res: any = await api.decideToolApproval(pendingApproval.id, false);
-                    setPendingApproval(null);
-                    if (res?.agent_resume?.response) {
-                      setQuickResponseText(res.agent_resume.response);
-                    }
-                    onRefreshTelemetry();
-                  }}
-                  className="os-mono text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                >
-                  Reject
-                </button>
+              <div className="flex flex-col items-center justify-center gap-1 text-[11px] border-b border-[var(--border-subtle)] pb-1.5">
+                <div className="flex flex-wrap items-center justify-center gap-3">
+                  <span className="os-mono text-[var(--status-warn)]">
+                    {pendingApproval.taint_escalated ? 'Taint-Escalated Action:' : 'Protected Action:'}
+                  </span>
+                  <span className="text-[var(--text-primary)] truncate max-w-xs">
+                    {pendingApproval.tool_name} ({pendingApproval.tool_id})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const res: any = await api.decideToolApproval(pendingApproval.id, true);
+                      setPendingApproval(null);
+                      if (res?.agent_resume?.response) {
+                        setQuickResponseText(res.agent_resume.response);
+                      }
+                      onTransientSuccess();
+                      onRefreshTelemetry();
+                    }}
+                    className="os-mono underline flex items-center gap-0.5 text-[var(--text-primary)]"
+                  >
+                    <Check className="w-3 h-3" /> Confirm
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const res: any = await api.decideToolApproval(pendingApproval.id, false);
+                      setPendingApproval(null);
+                      if (res?.agent_resume?.response) {
+                        setQuickResponseText(res.agent_resume.response);
+                      }
+                      onRefreshTelemetry();
+                    }}
+                    className="os-mono text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  >
+                    Reject
+                  </button>
+                </div>
+                {pendingApproval.reason && (
+                  <div className="text-[10px] text-[var(--status-warn)] text-center max-w-xl px-2">
+                    {pendingApproval.reason}
+                  </div>
+                )}
               </div>
             )}
 

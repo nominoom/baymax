@@ -183,6 +183,147 @@ class BaymaxScheduler:
         except Exception as exc:
             logger.debug(f"Could not attach Minecraft watchdog job: {exc}")
 
+        # Daily expired memory purge & nightly consolidation (moved off the retrieval hot path)
+        try:
+            tz = ZoneInfo(settings.timezone)
+            self.scheduler.add_job(
+                self._run_daily_memory_purge,
+                trigger=CronTrigger(hour=3, minute=30, timezone=tz),
+                id="__internal_memory_purge__",
+                name="Daily Expired Memory Purge",
+                replace_existing=True,
+                max_instances=1,
+                coalesce=True,
+            )
+            self.scheduler.add_job(
+                self._run_nightly_memory_consolidation,
+                trigger=CronTrigger(hour=3, minute=45, timezone=tz),
+                id="__internal_memory_consolidation__",
+                name="Nightly Memory Consolidation",
+                replace_existing=True,
+                max_instances=1,
+                coalesce=True,
+            )
+            with SessionLocal() as db:
+                row = db.query(AppSetting).filter(AppSetting.key == "low_priority_digest_hour").first()
+                digest_hour = 19
+                if row:
+                    try:
+                        digest_hour = max(0, min(23, int(json.loads(row.value_json))))
+                    except Exception:
+                        digest_hour = 19
+                trig_row = db.query(AppSetting).filter(AppSetting.key == "proactive_triggers_enabled").first()
+                triggers_enabled = True
+                if trig_row:
+                    try:
+                        triggers_enabled = bool(json.loads(trig_row.value_json))
+                    except Exception:
+                        triggers_enabled = True
+
+            self.scheduler.add_job(
+                self._run_daily_low_priority_digest,
+                trigger=CronTrigger(hour=digest_hour, minute=0, timezone=tz),
+                id="__internal_daily_digest__",
+                name="Daily Low-Priority Notification Digest",
+                replace_existing=True,
+                max_instances=1,
+                coalesce=True,
+            )
+            if triggers_enabled and not globally_paused:
+                self.scheduler.add_job(
+                    self._run_gmail_trigger_poll,
+                    trigger=IntervalTrigger(seconds=300),
+                    id="__internal_trigger_poll_gmail__",
+                    name="Proactive Gmail History Trigger Poll",
+                    replace_existing=True,
+                    max_instances=1,
+                    coalesce=True,
+                )
+                self.scheduler.add_job(
+                    self._run_calendar_trigger_poll,
+                    trigger=IntervalTrigger(seconds=600),
+                    id="__internal_trigger_poll_calendar__",
+                    name="Proactive Calendar Change Trigger Poll",
+                    replace_existing=True,
+                    max_instances=1,
+                    coalesce=True,
+                )
+                self.scheduler.add_job(
+                    self._run_minecraft_trigger_poll,
+                    trigger=IntervalTrigger(seconds=120),
+                    id="__internal_trigger_poll_minecraft__",
+                    name="Proactive Minecraft Event Trigger Poll",
+                    replace_existing=True,
+                    max_instances=1,
+                    coalesce=True,
+                )
+        except Exception as exc:
+            logger.debug(f"Could not attach memory/proactive maintenance jobs: {exc}")
+
+    async def _run_daily_low_priority_digest(self) -> None:
+        try:
+            from backend.services.proactive_speech import build_and_send_daily_digest
+
+            with SessionLocal() as db:
+                build_and_send_daily_digest(db)
+        except Exception as exc:
+            logger.debug(f"Daily digest job error: {exc}")
+
+    async def _run_gmail_trigger_poll(self) -> None:
+        try:
+            from backend.automations.triggers import poll_gmail_history
+
+            with SessionLocal() as db:
+                await poll_gmail_history(db)
+        except Exception as exc:
+            logger.debug(f"Gmail trigger poll error: {exc}")
+
+    async def _run_calendar_trigger_poll(self) -> None:
+        try:
+            from backend.automations.triggers import poll_calendar_changes
+
+            with SessionLocal() as db:
+                await poll_calendar_changes(db)
+        except Exception as exc:
+            logger.debug(f"Calendar trigger poll error: {exc}")
+
+    async def _run_minecraft_trigger_poll(self) -> None:
+        try:
+            from backend.automations.triggers import poll_minecraft_events
+
+            with SessionLocal() as db:
+                await poll_minecraft_events(db)
+        except Exception as exc:
+            logger.debug(f"Minecraft trigger poll error: {exc}")
+
+    async def _run_daily_memory_purge(self) -> None:
+        try:
+            from backend.memory.manager import purge_expired_memories
+
+            with SessionLocal() as db:
+                removed = purge_expired_memories(db)
+                if removed:
+                    log_activity("memory", f"Purged {removed} expired memory record(s)", severity="info", db=db)
+        except Exception as exc:
+            logger.debug(f"Daily memory purge error: {exc}")
+
+    async def _run_nightly_memory_consolidation(self) -> None:
+        try:
+            from backend.memory.manager import consolidate_memories
+
+            with SessionLocal() as db:
+                res = consolidate_memories(db)
+                if res["duplicates_merged"] or res["expired_removed"] or res["weekly_digest_sent"]:
+                    log_activity(
+                        "memory",
+                        "Nightly memory consolidation completed",
+                        details=json.dumps(res),
+                        severity="info",
+                        db=db,
+                    )
+        except Exception as exc:
+            logger.debug(f"Nightly memory consolidation error: {exc}")
+
     async def _run_minecraft_watchdog(self) -> None:
         try:
             from backend.services.startup_manager import check_and_recover_minecraft
@@ -414,6 +555,48 @@ class BaymaxScheduler:
                 f"{len(chg.get('new_announcements', []))} new announcement(s)."
             )
 
+        if routine_key == "deadline_nudges":
+            from backend.automations.triggers import check_canvas_deadline_nudges
+
+            thresholds = cfg.get("thresholds_minutes") or [1440, 180, 30]
+            with SessionLocal() as db:
+                res = await check_canvas_deadline_nudges(db, thresholds_minutes=thresholds)
+            sent = res.get("nudges_sent") or []
+            if not sent:
+                return f"Checked {res.get('checked', 0)} upcoming Canvas assignment(s); no new deadline nudges due."
+            labels = ", ".join(f"{n['name']} ({n['tier_minutes']}m)" for n in sent[:5])
+            return f"Sent {len(sent)} escalating deadline nudge(s): {labels}."
+
+        if routine_key == "spoken_reminder":
+            msg = str(cfg.get("message") or task_name or "Reminder from Baymax.")
+            from backend.services.proactive_speech import deliver_proactive_alert
+
+            with SessionLocal() as db:
+                await deliver_proactive_alert(
+                    db=db,
+                    category="reminder",
+                    title=task_name,
+                    message=msg,
+                    severity="info",
+                    dedupe_key=f"spoken_rem_{task_name}_{datetime.now(timezone.utc).strftime('%Y%m%d%H%M')}",
+                    source_type="reminder",
+                    importance_score=88,
+                )
+            try:
+                from backend.services.voice.coordinator import voice_coordinator
+
+                voice_coordinator.set_active_reminder(title=task_name, message=msg)
+                await voice_coordinator.broadcast(
+                    {
+                        "type": "voice_reminder",
+                        "title": task_name,
+                        "text": msg,
+                    }
+                )
+            except Exception:
+                pass
+            return f"Spoken reminder delivered: {msg}"
+
         if routine_key == "system_health":
             metrics = get_system_metrics()
             ollama_status = await ollama_engine.check_status()
@@ -450,64 +633,113 @@ class BaymaxScheduler:
                 return f"Reminder: {reminder_text}\n\nRelated saved items:\n" + "\n".join(proj_memories[:5])
             return f"Reminder: {reminder_text}"
 
-        live_sections: List[str] = []
-        if canvas_cfg and canvas_cfg.status == "connected":
+        # Build routine instruction for the real OpenAI agent (with presets for built-in routines)
+        preset_instructions = {
+            "morning_briefing": (
+                "Prepare a calm, concise Morning Briefing for today using your read-only tools: "
+                "1) today's Google Calendar events (if connected), "
+                "2) Canvas items due today and within the next 48 hours (if connected), "
+                "3) important unread Gmail messages (if connected), "
+                "4) current local weather via weather.current_and_forecast, and "
+                "5) one concrete suggested focus block based on open time and highest-priority deadlines. "
+                "Keep it crisp and spoken-friendly."
+            ),
+            "evening_review": (
+                "Prepare a concise Evening Wrap-Up using your read-only tools: "
+                "1) tomorrow's calendar load and classes/meetings, "
+                "2) any overdue or due-tomorrow Canvas assignments, and "
+                "3) one quick prep suggestion for tomorrow morning."
+            ),
+            "weekly_planning": (
+                "Review the user's Google Calendar and Canvas deadlines for the next 7 days using your read-only tools. "
+                "Identify open free slots and propose 1-3 focused study blocks by calling calendar.create_event "
+                "(remember unattended runs will queue them safely as pending approvals for the user to confirm)."
+            ),
+        }
+        custom_instruction = (
+            cfg.get("custom_prompt")
+            or cfg.get("action")
+            or preset_instructions.get(routine_key)
+            or f"Execute scheduled routine '{task_name}' using your tools and produce a concise summary."
+        )
+
+        # 1. Primary path: Real OpenAI Agent with full tool framework, background sub-budget, and unattended Protected approval guard
+        from backend.ai.openai_client import BudgetExceededError, has_openai_api_key
+        from backend.core.settings_cache import get_cached_setting
+
+        if has_openai_api_key():
             try:
-                from backend.integrations.adapters.canvas import sync_canvas_and_diff
+                from backend.agents.context import build_turn_context
+                from backend.agents.openai_agent import run_openai_agent_task_sync
+
                 with SessionLocal() as db:
-                    ov = await sync_canvas_and_diff(db, notify_changes=False)
-                live_sections.append(
-                    "Canvas Upcoming (7d): "
-                    + json.dumps(ov.get("upcoming_assignments", [])[:8])
-                )
+                    default_cap = float(get_cached_setting(db, "routine_default_cost_cap_usd", 0.15) or 0.15)
+                    cost_cap = float(cfg.get("cost_cap_usd") or default_cap)
+                    turn_ctx = await build_turn_context(db)
+                    agent_res = await run_openai_agent_task_sync(
+                        db=db,
+                        goal=custom_instruction,
+                        unattended=True,
+                        max_cost_usd=cost_cap,
+                        max_steps=8,
+                        usage_source="background",
+                        turn_context=turn_ctx,
+                    )
+                if agent_res.get("error"):
+                    raise RuntimeError(str(agent_res["error"]))
+                summary_text = str(agent_res.get("response") or "").strip()
+                if not summary_text and agent_res.get("pending_approval"):
+                    pa = agent_res["pending_approval"]
+                    summary_text = (
+                        f"Routine '{task_name}' proposed Protected action '{pa.get('tool_name', pa.get('tool_id'))}' "
+                        "and queued it for your approval."
+                    )
+                if summary_text:
+                    if routine_key == "morning_briefing":
+                        from backend.services.proactive_speech import deliver_proactive_alert
+
+                        with SessionLocal() as db:
+                            await deliver_proactive_alert(
+                                db=db,
+                                category="morning_briefing",
+                                title="Morning Briefing",
+                                message=summary_text[:360],
+                                severity="info",
+                                dedupe_key=f"morning_briefing_{datetime.now(timezone.utc).strftime('%Y%m%d')}",
+                                source_type="automation",
+                                is_morning_briefing=True,
+                            )
+                    return summary_text
+            except BudgetExceededError as exc:
+                return f"Routine '{task_name}' skipped: {exc}"
             except Exception as exc:
-                live_sections.append(f"Canvas retrieval error: {exc}")
+                logger.warning(f"OpenAI routine execution failed for '{task_name}', falling back to offline path: {exc}")
 
-        if gcal_cfg and gcal_cfg.status in ("connected", "limited_permissions"):
-            try:
-                from backend.integrations.adapters.google_calendar import list_events
-                evs = await list_events(days_ahead=2, max_results=15)
-                live_sections.append("Upcoming Google Calendar Events: " + json.dumps(evs[:10]))
-            except Exception as exc:
-                live_sections.append(f"Calendar retrieval error: {exc}")
-
-        if gmail_cfg and gmail_cfg.status in ("connected", "limited_permissions"):
-            try:
-                from backend.integrations.adapters.gmail import search_messages
-                msgs = await search_messages(query="in:inbox is:unread", max_results=6)
-                live_sections.append("Unread Gmail Messages: " + json.dumps(msgs))
-            except Exception as exc:
-                live_sections.append(f"Gmail retrieval error: {exc}")
-
-        integration_status_report = (
-            f"- Google Calendar: {gcal_cfg.status if gcal_cfg else 'disconnected'}\n"
-            f"- Gmail: {gmail_cfg.status if gmail_cfg else 'disconnected'}\n"
-            f"- Canvas LMS: {canvas_cfg.status if canvas_cfg else 'disconnected'}"
-        )
-
+        # 2. Offline fallback path: Ollama summary (never returns a raw context dump)
         metrics = get_system_metrics()
-        custom_instruction = cfg.get("custom_prompt") or cfg.get("action") or ""
-        context_block = (
-            f"Routine: {task_name} ({routine_key})\n"
-            f"{'Requested Instruction: ' + custom_instruction + chr(10) if custom_instruction else ''}"
-            f"Verified Integration Status:\n{integration_status_report}\n\n"
-            + ("\n\n".join(live_sections) + "\n\n" if live_sections else "")
-            + f"Approved User Memories ({len(memory_lines)} items):\n"
-            + ("\n".join(memory_lines) if memory_lines else "No saved memories yet.")
-            + f"\n\nHost Telemetry: CPU {metrics['cpu_usage_percent']}%, RAM {metrics['ram_used_gb']}/{metrics['ram_total_gb']} GB."
+        integration_status_report = (
+            f"Google Calendar: {gcal_cfg.status if gcal_cfg else 'disconnected'}; "
+            f"Gmail: {gmail_cfg.status if gmail_cfg else 'disconnected'}; "
+            f"Canvas LMS: {canvas_cfg.status if canvas_cfg else 'disconnected'}"
         )
-
         ollama_status = await ollama_engine.check_status()
         local_models = [m.get("name") for m in (ollama_status.get("models") or []) if m.get("name")]
         if not ollama_status["connected"] or not local_models:
-            return f"Routine executed (local state only — no local Ollama model ready):\n{context_block}"
+            return (
+                f"{task_name} completed in offline mode (OpenAI and local Ollama unavailable). "
+                f"Integrations — {integration_status_report}. "
+                f"Host CPU {metrics['cpu_usage_percent']}%, RAM {metrics['ram_used_gb']}/{metrics['ram_total_gb']} GB."
+            )
 
         routine_model = settings.default_model if settings.default_model in local_models else local_models[0]
         prompt = (
-            "You are Baymax executing an autonomous scheduled routine. "
-            "Based strictly on the verified local state below (do NOT invent or fabricate any unverified emails, calendar events, or Canvas assignments), "
-            "produce a concise, structured markdown summary for the user.\n\n"
-            f"{context_block}"
+            "You are Baymax executing an autonomous scheduled routine offline. "
+            "Based strictly on the verified local state below (never fabricate events, emails, or assignments), "
+            "produce a concise 2-4 sentence summary for the user.\n\n"
+            f"Routine: {task_name} ({routine_key})\n"
+            f"Instruction: {custom_instruction}\n"
+            f"Integrations: {integration_status_report}\n"
+            f"Approved Memories ({len(memory_lines)}): " + ("; ".join(memory_lines[:6]) if memory_lines else "None")
         )
         res = await ollama_engine.generate_sync(
             model=routine_model,
@@ -515,7 +747,7 @@ class BaymaxScheduler:
             temperature=0.4,
             think=False,
         )
-        return res["content"] or context_block
+        return (res.get("content") or "").strip() or f"{task_name} completed offline ({integration_status_report})."
 
 
 baymax_scheduler = BaymaxScheduler()

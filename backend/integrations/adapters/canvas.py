@@ -432,3 +432,192 @@ async def sync_canvas_and_diff(db: Session, notify_changes: bool = True) -> Dict
             )
 
     return overview
+
+
+async def fetch_canvas_course_syllabus(db: Session, course_id: int) -> Dict[str, Any]:
+    base_url, token, _ = _get_canvas_credentials(db)
+    headers = {"Authorization": f"Bearer {token}"}
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resp = await client.get(
+            f"{base_url}/api/v1/courses/{int(course_id)}",
+            headers=headers,
+            params={"include[]": "syllabus_body"},
+        )
+        if resp.status_code != 200:
+            raise RuntimeError(f"Canvas syllabus error (HTTP {resp.status_code}): {redact_secrets(resp.text[:200])}")
+        data = resp.json()
+    return {
+        "course_id": int(course_id),
+        "course_name": data.get("name") or "",
+        "syllabus_text": _strip_html(data.get("syllabus_body"))[:10000],
+    }
+
+
+async def fetch_canvas_course_pages(db: Session, course_id: int) -> List[Dict[str, Any]]:
+    base_url, token, _ = _get_canvas_credentials(db)
+    headers = {"Authorization": f"Bearer {token}"}
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        raw = await _canvas_get_paginated(
+            client,
+            f"{base_url}/api/v1/courses/{int(course_id)}/pages",
+            headers,
+            params={"per_page": 30, "sort": "updated_at", "order": "desc"},
+            max_pages=2,
+        )
+    return [
+        {
+            "url": p.get("url"),
+            "title": p.get("title"),
+            "updated_at": _to_detroit_iso(p.get("updated_at")),
+            "published": bool(p.get("published", True)),
+        }
+        for p in raw
+        if isinstance(p, dict)
+    ]
+
+
+async def fetch_canvas_page_detail(db: Session, course_id: int, page_url: str) -> Dict[str, Any]:
+    base_url, token, _ = _get_canvas_credentials(db)
+    headers = {"Authorization": f"Bearer {token}"}
+    slug = str(page_url).strip().lstrip("/")
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resp = await client.get(f"{base_url}/api/v1/courses/{int(course_id)}/pages/{slug}", headers=headers)
+        if resp.status_code != 200:
+            raise RuntimeError(f"Canvas page error (HTTP {resp.status_code}): {redact_secrets(resp.text[:200])}")
+        p = resp.json()
+    return {
+        "course_id": int(course_id),
+        "url": p.get("url"),
+        "title": p.get("title"),
+        "updated_at": _to_detroit_iso(p.get("updated_at")),
+        "body": _strip_html(p.get("body"))[:10000],
+    }
+
+
+async def fetch_canvas_course_files(db: Session, course_id: int, search_term: str = "") -> List[Dict[str, Any]]:
+    base_url, token, _ = _get_canvas_credentials(db)
+    headers = {"Authorization": f"Bearer {token}"}
+    params: Dict[str, Any] = {"per_page": 30}
+    if search_term and search_term.strip():
+        params["search_term"] = search_term.strip()
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        raw = await _canvas_get_paginated(
+            client,
+            f"{base_url}/api/v1/courses/{int(course_id)}/files",
+            headers,
+            params=params,
+            max_pages=2,
+        )
+    return [
+        {
+            "id": f.get("id"),
+            "display_name": f.get("display_name") or f.get("filename"),
+            "content_type": f.get("content-type"),
+            "size": f.get("size"),
+            "updated_at": _to_detroit_iso(f.get("updated_at")),
+            "url": f.get("url"),
+        }
+        for f in raw
+        if isinstance(f, dict)
+    ]
+
+
+async def fetch_canvas_grades_detail(db: Session, course_id: int) -> Dict[str, Any]:
+    base_url, token, _ = _get_canvas_credentials(db)
+    headers = {"Authorization": f"Bearer {token}"}
+    async with httpx.AsyncClient(timeout=18.0) as client:
+        groups = await _canvas_get_paginated(
+            client,
+            f"{base_url}/api/v1/courses/{int(course_id)}/assignment_groups",
+            headers,
+            params={"include[]": ["assignments", "submission"], "per_page": 30},
+            max_pages=2,
+        )
+    detailed = []
+    for g in groups:
+        if not isinstance(g, dict):
+            continue
+        assigns = []
+        for a in (g.get("assignments") or [])[:25]:
+            if not isinstance(a, dict):
+                continue
+            sub = a.get("submission") or {}
+            assigns.append(
+                {
+                    "id": a.get("id"),
+                    "name": a.get("name"),
+                    "points_possible": a.get("points_possible"),
+                    "score": sub.get("score") if isinstance(sub, dict) else None,
+                    "grade": sub.get("grade") if isinstance(sub, dict) else None,
+                    "workflow_state": sub.get("workflow_state") if isinstance(sub, dict) else None,
+                }
+            )
+        detailed.append(
+            {
+                "group_id": g.get("id"),
+                "group_name": g.get("name"),
+                "group_weight": g.get("group_weight"),
+                "assignments": assigns,
+            }
+        )
+    return {"course_id": int(course_id), "assignment_groups": detailed}
+
+
+async def build_course_digest(
+    db: Session,
+    course_id: int,
+    days_ahead: int = 7,
+) -> Dict[str, Any]:
+    """Combine Canvas course syllabus dates, upcoming assignments, and merged free calendar slots into a study plan."""
+    syllabus = await fetch_canvas_course_syllabus(db, course_id)
+    syl_text = str(syllabus.get("syllabus_text") or "")
+    # Extract date-like mentions from syllabus text
+    date_mentions = re.findall(
+        r"(?:(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2}(?:,\s*\d{4})?|\d{1,2}/\d{1,2}(?:/\d{2,4})?)",
+        syl_text,
+        re.IGNORECASE,
+    )[:12]
+
+    snap = (
+        db.query(IntegrationSnapshot)
+        .filter(IntegrationSnapshot.id == "canvas_lms:academic_overview")
+        .first()
+    )
+    upcoming: List[Dict[str, Any]] = []
+    if snap and snap.payload_json:
+        try:
+            ov = json.loads(snap.payload_json)
+            for a in ov.get("upcoming_assignments") or []:
+                if int(a.get("course_id") or -1) == int(course_id):
+                    upcoming.append(a)
+        except Exception:
+            pass
+
+    free_slots: List[Dict[str, Any]] = []
+    try:
+        from backend.integrations.adapters.google_calendar import find_free_slots
+
+        cal_res = await find_free_slots(days_ahead=days_ahead, min_duration_minutes=60)
+        free_slots = list(cal_res.get("free_slots") or [])[:8]
+    except Exception:
+        free_slots = []
+
+    study_plan: List[Dict[str, Any]] = []
+    for idx, assign in enumerate(upcoming[:6]):
+        slot = free_slots[idx] if idx < len(free_slots) else None
+        study_plan.append(
+            {
+                "assignment": assign.get("name"),
+                "due_at": assign.get("due_at"),
+                "suggested_slot": slot,
+            }
+        )
+
+    return {
+        "course_id": int(course_id),
+        "course_name": syllabus.get("course_name", ""),
+        "syllabus_dates": date_mentions,
+        "upcoming_assignments": upcoming[:10],
+        "available_free_slots": free_slots,
+        "study_plan": study_plan,
+    }

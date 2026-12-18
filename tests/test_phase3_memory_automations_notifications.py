@@ -8,6 +8,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
 
 from backend.api.main import app
+from backend.security.credentials import get_or_create_api_token
 from backend.automations.nl_parser import parse_natural_language_automation
 from backend.automations.scheduler import baymax_scheduler
 from backend.db.database import MemoryRecord, ScheduledTask, SessionLocal, TaskExecution, init_db, utc_now
@@ -18,7 +19,7 @@ from backend.services.notifications import create_notification
 @pytest.mark.asyncio
 async def test_phase3_fts5_memory_retrieval_and_deletion_exclusion():
     init_db()
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8420", headers={"Authorization": f"Bearer {get_or_create_api_token()}"}) as client:
         # Create two distinct approved memories and one unrelated memory
         m1 = (
             await client.post(
@@ -150,7 +151,7 @@ def test_phase3_nl_automation_parser_examples():
 @pytest.mark.asyncio
 async def test_phase3_scheduler_idempotency_canvas_guard_and_pause_all():
     init_db()
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8420", headers={"Authorization": f"Bearer {get_or_create_api_token()}"}) as client:
         # 1. Canvas monitor must NOT be allowed to activate while disconnected
         auto_data = (await client.get("/api/automations")).json()
         canvas_task = next(t for t in auto_data["tasks"] if t["routine_key"] == "canvas_monitor")
@@ -192,7 +193,7 @@ async def test_phase3_scheduler_idempotency_canvas_guard_and_pause_all():
 @pytest.mark.asyncio
 async def test_phase3_notifications_dedup_and_activity_timeline():
     init_db()
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8420", headers={"Authorization": f"Bearer {get_or_create_api_token()}"}) as client:
         # Deduplication test
         with SessionLocal() as db:
             n1 = create_notification(

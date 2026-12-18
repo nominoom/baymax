@@ -7,7 +7,7 @@ import httpx
 
 from backend.core.config import settings
 from backend.security.credentials import redact_secrets
-from backend.security.google_oauth import get_valid_google_access_token
+from backend.security.google_oauth import get_valid_google_access_token, list_google_accounts
 
 CALENDAR_API_BASE = "https://www.googleapis.com/calendar/v3"
 
@@ -51,58 +51,70 @@ async def list_events(
     time_max_iso: Optional[str] = None,
     query: Optional[str] = None,
     max_results: int = 40,
+    account: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    token, _, _ = await get_valid_google_access_token("calendar")
-    headers = {"Authorization": f"Bearer {token}"}
+    accounts = list_google_accounts()
+    target_accounts = [account] if account else ([a["account_id"] for a in accounts] or [None])
     tz = ZoneInfo(settings.timezone)
-
     now_local = datetime.now(tz)
     t_min = time_min_iso or now_local.isoformat()
     t_max = time_max_iso or (now_local + timedelta(days=days_ahead)).isoformat()
 
-    params: Dict[str, Any] = {
-        "timeMin": t_min,
-        "timeMax": t_max,
-        "singleEvents": "true",  # Expands recurring events accurately
-        "orderBy": "startTime",
-        "timeZone": settings.timezone,
-        "maxResults": min(100, max(1, max_results)),
-    }
-    if query and query.strip():
-        params["q"] = query.strip()
+    events: List[Dict[str, Any]] = []
+    for acc_id in target_accounts:
+        try:
+            token, _, acc_email = await get_valid_google_access_token("calendar", account=acc_id)
+        except PermissionError:
+            if account or len(target_accounts) == 1:
+                raise
+            continue
+        acc_label = next((a["label"] for a in accounts if a["account_id"] == acc_id or a["email"] == acc_email), "Personal")
+        headers = {"Authorization": f"Bearer {token}"}
+        params: Dict[str, Any] = {
+            "timeMin": t_min,
+            "timeMax": t_max,
+            "singleEvents": "true",
+            "orderBy": "startTime",
+            "timeZone": settings.timezone,
+            "maxResults": min(100, max(1, max_results)),
+        }
+        if query and query.strip():
+            params["q"] = query.strip()
 
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        resp = await client.get(
-            f"{CALENDAR_API_BASE}/calendars/{calendar_id}/events",
-            headers=headers,
-            params=params,
-        )
-        if resp.status_code == 401:
-            raise PermissionError("Google Calendar authentication expired (401). Reconnect Google.")
-        if resp.status_code != 200:
-            raise RuntimeError(f"Google Calendar API error ({resp.status_code}): {redact_secrets(resp.text[:200])}")
-        items = resp.json().get("items", [])
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.get(
+                f"{CALENDAR_API_BASE}/calendars/{calendar_id}/events",
+                headers=headers,
+                params=params,
+            )
+            if resp.status_code == 401:
+                raise PermissionError(f"Google Calendar authentication expired (401) for {acc_email}. Reconnect Google.")
+            if resp.status_code != 200:
+                raise RuntimeError(f"Google Calendar API error ({resp.status_code}): {redact_secrets(resp.text[:200])}")
+            items = resp.json().get("items", [])
 
-    events = []
-    for ev in items:
-        start_dt, all_day = _parse_event_dt(ev.get("start", {}), tz)
-        end_dt, _ = _parse_event_dt(ev.get("end", {}), tz)
-        events.append(
-            {
-                "id": ev.get("id"),
-                "calendar_id": calendar_id,
-                "summary": ev.get("summary", "(No Title)"),
-                "description": (ev.get("description") or "")[:400],
-                "location": ev.get("location", ""),
-                "start": start_dt.isoformat() if start_dt else None,
-                "end": end_dt.isoformat() if end_dt else None,
-                "all_day": all_day,
-                "status": ev.get("status"),
-                "html_link": ev.get("htmlLink"),
-                "attendees": [a.get("email") for a in ev.get("attendees", []) if a.get("email")],
-            }
-        )
-    return events
+        for ev in items:
+            start_dt, all_day = _parse_event_dt(ev.get("start", {}), tz)
+            end_dt, _ = _parse_event_dt(ev.get("end", {}), tz)
+            events.append(
+                {
+                    "id": ev.get("id"),
+                    "calendar_id": calendar_id,
+                    "account_email": acc_email,
+                    "account_label": acc_label,
+                    "summary": ev.get("summary", "(No Title)"),
+                    "description": (ev.get("description") or "")[:400],
+                    "location": ev.get("location", ""),
+                    "start": start_dt.isoformat() if start_dt else None,
+                    "end": end_dt.isoformat() if end_dt else None,
+                    "all_day": all_day,
+                    "status": ev.get("status"),
+                    "html_link": ev.get("htmlLink"),
+                    "attendees": [a.get("email") for a in ev.get("attendees", []) if a.get("email")],
+                }
+            )
+    events.sort(key=lambda e: e.get("start") or "")
+    return events[:max_results]
 
 
 async def find_free_slots(
@@ -111,11 +123,12 @@ async def find_free_slots(
     work_start_hour: int = 8,
     work_end_hour: int = 22,
     calendar_id: str = "primary",
+    account: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Find open availability slots and detect overlapping events in America/Detroit."""
+    """Find merged open availability slots across all connected Google calendars (or a specific account)."""
     tz = ZoneInfo(settings.timezone)
     now_local = datetime.now(tz)
-    events = await list_events(calendar_id=calendar_id, days_ahead=days_ahead)
+    events = await list_events(calendar_id=calendar_id, days_ahead=days_ahead, account=account)
 
     busy_intervals: List[tuple[datetime, datetime, str]] = []
     for ev in events:
@@ -185,7 +198,9 @@ async def find_free_slots(
 
 
 async def create_calendar_event(params: Dict[str, Any]) -> Dict[str, Any]:
-    token, _, _ = await get_valid_google_access_token("calendar.events")
+    token, _, acc_email = await get_valid_google_access_token(
+        "calendar.events", account=params.get("account"), require_explicit=True
+    )
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
     calendar_id = params.get("calendar_id") or "primary"
 
@@ -212,6 +227,7 @@ async def create_calendar_event(params: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "created": True,
         "event_id": created.get("id"),
+        "account": acc_email,
         "summary": created.get("summary"),
         "start": created.get("start"),
         "end": created.get("end"),
@@ -220,7 +236,9 @@ async def create_calendar_event(params: Dict[str, Any]) -> Dict[str, Any]:
 
 
 async def update_calendar_event(params: Dict[str, Any]) -> Dict[str, Any]:
-    token, _, _ = await get_valid_google_access_token("calendar.events")
+    token, _, acc_email = await get_valid_google_access_token(
+        "calendar.events", account=params.get("account"), require_explicit=True
+    )
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
     calendar_id = params.get("calendar_id") or "primary"
     event_id = params["event_id"]
@@ -244,11 +262,13 @@ async def update_calendar_event(params: Dict[str, Any]) -> Dict[str, Any]:
         if resp.status_code != 200:
             raise RuntimeError(f"Failed to update event ({resp.status_code}): {redact_secrets(resp.text[:200])}")
         updated = resp.json()
-    return {"updated": True, "event_id": updated.get("id"), "summary": updated.get("summary")}
+    return {"updated": True, "event_id": updated.get("id"), "account": acc_email, "summary": updated.get("summary")}
 
 
 async def delete_calendar_event(params: Dict[str, Any]) -> Dict[str, Any]:
-    token, _, _ = await get_valid_google_access_token("calendar.events")
+    token, _, acc_email = await get_valid_google_access_token(
+        "calendar.events", account=params.get("account"), require_explicit=True
+    )
     headers = {"Authorization": f"Bearer {token}"}
     calendar_id = params.get("calendar_id") or "primary"
     event_id = params["event_id"]
@@ -260,4 +280,4 @@ async def delete_calendar_event(params: Dict[str, Any]) -> Dict[str, Any]:
         )
         if resp.status_code not in (200, 204):
             raise RuntimeError(f"Failed to cancel event ({resp.status_code}): {redact_secrets(resp.text[:200])}")
-    return {"cancelled": True, "event_id": event_id}
+    return {"cancelled": True, "event_id": event_id, "account": acc_email}

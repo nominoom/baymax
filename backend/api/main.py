@@ -5,15 +5,22 @@ import time
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
 
-from fastapi import Depends, FastAPI, File, HTTPException, Query, Response, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 from pydantic import BaseModel, Field
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from datetime import datetime
+from backend.agents.context import invalidate_turn_context_cache
+from backend.agents.conversation_memory import (
+    build_conversation_history_messages,
+    maybe_update_conversation_summary,
+    remove_conversation_fts,
+)
 from backend.agents.openai_agent import (
     build_voice_mode_instructions,
     cancel_agent_task,
@@ -29,6 +36,7 @@ from backend.agents.tools import (
     EMERGENCY_STOP_STATE,
     clear_emergency_stop,
     decide_tool_approval,
+    invalidate_tool_schema_cache,
     list_registered_tools,
     request_or_execute_tool,
     trigger_emergency_stop,
@@ -46,6 +54,11 @@ from backend.ai.ollama_client import ollama_engine
 from backend.automations.nl_parser import parse_natural_language_automation
 from backend.automations.scheduler import baymax_scheduler
 from backend.core.config import BASE_DIR, logger, settings
+from backend.core.settings_cache import (
+    get_all_cached_settings,
+    get_cached_setting,
+    invalidate_settings_cache,
+)
 from backend.db.database import (
     ActivityLog,
     AgentTask,
@@ -70,14 +83,27 @@ from backend.integrations.adapters.canvas import (
     verify_canvas_connection,
 )
 from backend.memory.manager import (
+    approve_memory_record,
     build_memory_context_block,
+    consolidate_memories,
+    ensure_local_embedding,
+    extract_memories_llm,
     extract_memory_candidates_from_message,
     normalize_category,
     remove_memory_fts,
+    sync_core_profile_from_memory,
     sync_memory_fts,
+)
+from backend.security.auth import (
+    ALLOWED_HOSTS,
+    ALLOWED_ORIGINS,
+    LocalAPIAuthMiddleware,
+    authenticate_websocket,
+    set_spa_auth_cookie,
 )
 from backend.security.credentials import (
     delete_secret,
+    get_or_create_api_token,
     get_secret,
     redact_secrets,
     store_secret,
@@ -126,6 +152,7 @@ from backend.services.unified_logs import query_unified_logs
 async def lifespan(app: FastAPI):
     logger.info("Initializing Baymax database and autonomous services...")
     init_db()
+    get_or_create_api_token()
     with SessionLocal() as db:
         url_setting = db.query(AppSetting).filter(AppSetting.key == "ollama_base_url").first()
         if url_setting:
@@ -151,10 +178,14 @@ async def lifespan(app: FastAPI):
     asyncio.create_task(_bg_warm_tts())
     baymax_scheduler.start()
     voice_coordinator.attach_app(app)
+    from backend.modules.supervisor import module_supervisor
+    asyncio.create_task(module_supervisor.start_enabled_modules())
     yield
+    await module_supervisor.shutdown_all()
     voice_coordinator.shutdown()
     tts_service.cancel_session(reason="Server shutdown")
     baymax_scheduler.shutdown()
+    await openai_engine.close()
     logger.info("Baymax backend service stopped.")
 
 
@@ -164,12 +195,18 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+# Middleware stack (outermost runs first: TrustedHost -> CORS -> LocalAPIAuth)
+app.add_middleware(LocalAPIAuthMiddleware)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=list(ALLOWED_ORIGINS),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+)
+app.add_middleware(
+    TrustedHostMiddleware,
+    allowed_hosts=ALLOWED_HOSTS,
 )
 
 
@@ -269,6 +306,12 @@ class MemoryUpdateRequest(BaseModel):
     retention: Optional[str] = None
     importance: Optional[int] = None
     approved: Optional[bool] = None
+    tags: Optional[List[str]] = None
+
+
+class MemoryBatchRequest(BaseModel):
+    ids: List[str] = Field(default_factory=list)
+    action: str = Field(..., description="approve | reject")
 
 
 class TaskCreateRequest(BaseModel):
@@ -379,6 +422,8 @@ def _serialize_conversation(c: Conversation, include_messages: bool = False) -> 
         "title": c.title,
         "model": c.model,
         "system_prompt": c.system_prompt,
+        "summary": getattr(c, "summary", None),
+        "summary_updated_at": c.summary_updated_at.isoformat() if getattr(c, "summary_updated_at", None) else None,
         "pinned": c.pinned,
         "archived": c.archived,
         "created_at": c.created_at.isoformat() if c.created_at else None,
@@ -401,6 +446,7 @@ def _serialize_message(m: Message) -> Dict[str, Any]:
         "status": m.status,
         "error_message": m.error_message,
         "attachments": m.attachments,
+        "tool_activity": m.tool_activity,
         "token_count": m.token_count,
         "duration_ms": m.duration_ms,
         "ttft_ms": m.ttft_ms,
@@ -425,6 +471,8 @@ def _serialize_memory(m: MemoryRecord) -> Dict[str, Any]:
         "sensitivity": getattr(m, "sensitivity", "standard") or "standard",
         "importance": m.importance,
         "tags": tags,
+        "expires_at": m.expires_at.isoformat() if getattr(m, "expires_at", None) else None,
+        "superseded_by": getattr(m, "superseded_by", None),
         "last_accessed_at": m.last_accessed_at.isoformat() if m.last_accessed_at else None,
         "created_at": m.created_at.isoformat() if m.created_at else None,
         "updated_at": m.updated_at.isoformat() if m.updated_at else None,
@@ -517,13 +565,7 @@ async def health_check(db: Session = Depends(get_db)):
 
 
 def _get_setting_val(db: Session, key: str, default: Any) -> Any:
-    row = db.query(AppSetting).filter(AppSetting.key == key).first()
-    if not row:
-        return default
-    try:
-        return json.loads(row.value_json)
-    except Exception:
-        return default
+    return get_cached_setting(db, key, default)
 
 
 _CALENDAR_SUMMARY_CACHE: Dict[str, Any] = {"ts": 0.0, "events": []}
@@ -820,6 +862,8 @@ async def get_telemetry_history(
 @app.websocket("/ws/telemetry")
 async def telemetry_websocket(websocket: WebSocket):
     """Push centralized telemetry frames over WebSocket with configurable interval."""
+    if not await authenticate_websocket(websocket):
+        return
     await websocket.accept()
     interval_s = 3.0
     try:
@@ -1061,6 +1105,7 @@ async def delete_conversation(conversation_id: str, db: Session = Depends(get_db
     conv = db.query(Conversation).filter(Conversation.id == conversation_id).first()
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found")
+    remove_conversation_fts(db, conversation_id)
     db.delete(conv)
     db.commit()
     return {"deleted": True, "id": conversation_id}
@@ -1157,70 +1202,82 @@ async def stream_conversation_message(
     automation_proposal: Optional[Dict[str, Any]] = None
     clarification_note = ""
 
+    # Determine active model early so regex NL automation pre-parsing runs only on offline Ollama fallback
+    selected_setting = db.query(AppSetting).filter(AppSetting.key == "selected_model").first()
+    default_model = json.loads(selected_setting.value_json) if selected_setting else settings.default_model
+    active_model = req.model or conv.model or default_model
+    conv.model = active_model
+    use_openai = is_openai_model(str(active_model or ""))
+
     if req.content.strip() and not req.retry_message_id:
         if auto_mem:
             mem_res = extract_memory_candidates_from_message(db, req.content, conversation_id)
             extracted_candidates = mem_res.get("created_candidates", [])
             forget_candidates = mem_res.get("forget_candidates", [])
 
-        nl_prop = parse_natural_language_automation(req.content, tz_name=settings.timezone)
-        if nl_prop.detected:
-            if nl_prop.needs_clarification and nl_prop.clarification_question:
-                clarification_note = (
-                    f"\n\n[Scheduler Note: The user asked to schedule a task, but key timing info is missing. "
-                    f"Ask the user clearly: \"{nl_prop.clarification_question}\"]"
-                )
-            elif not nl_prop.needs_clarification:
-                parsed_run_at = None
-                if nl_prop.run_at_iso:
-                    try:
-                        parsed_run_at = datetime.fromisoformat(nl_prop.run_at_iso)
-                    except Exception:
-                        parsed_run_at = None
-                pending_task = ScheduledTask(
-                    name=nl_prop.name,
-                    description=nl_prop.description,
-                    task_type="routine",
-                    routine_key=nl_prop.routine_key,
-                    schedule_type=nl_prop.schedule_type,
-                    cron_expression=nl_prop.cron_expression,
-                    run_at=parsed_run_at,
-                    interval_seconds=nl_prop.interval_seconds,
-                    timezone=nl_prop.timezone,
-                    prompt_or_config=json.dumps(nl_prop.prompt_or_config),
-                    natural_language_summary=nl_prop.natural_language_summary,
-                    approval_status="pending_approval",
-                    source_conversation_id=conversation_id,
-                    enabled=False,
-                )
-                db.add(pending_task)
-                db.commit()
-                db.refresh(pending_task)
-                automation_proposal = _serialize_task(pending_task)
-                log_activity(
-                    "automation",
-                    f"Proposed automation from chat: {pending_task.name}",
-                    details=nl_prop.natural_language_summary,
-                    severity="info",
-                    source_event="chat_nl_parser",
-                    status="pending_approval",
-                    related_task_id=pending_task.id,
-                    related_conversation_id=conversation_id,
-                    db=db,
-                )
-
-    # Determine active model and settings
-    selected_setting = db.query(AppSetting).filter(AppSetting.key == "selected_model").first()
-    default_model = json.loads(selected_setting.value_json) if selected_setting else settings.default_model
-    active_model = req.model or conv.model or default_model
-    conv.model = active_model
+        # On OpenAI path, the model invokes automation.propose directly; keep regex parser as offline Ollama fallback
+        if not use_openai:
+            nl_prop = parse_natural_language_automation(req.content, tz_name=settings.timezone)
+            if nl_prop.detected:
+                if nl_prop.needs_clarification and nl_prop.clarification_question:
+                    clarification_note = (
+                        f"\n\n[Scheduler Note: The user asked to schedule a task, but key timing info is missing. "
+                        f"Ask the user clearly: \"{nl_prop.clarification_question}\"]"
+                    )
+                elif not nl_prop.needs_clarification:
+                    parsed_run_at = None
+                    if nl_prop.run_at_iso:
+                        try:
+                            parsed_run_at = datetime.fromisoformat(nl_prop.run_at_iso)
+                        except Exception:
+                            parsed_run_at = None
+                    pending_task = ScheduledTask(
+                        name=nl_prop.name,
+                        description=nl_prop.description,
+                        task_type="routine",
+                        routine_key=nl_prop.routine_key,
+                        schedule_type=nl_prop.schedule_type,
+                        cron_expression=nl_prop.cron_expression,
+                        run_at=parsed_run_at,
+                        interval_seconds=nl_prop.interval_seconds,
+                        timezone=nl_prop.timezone,
+                        prompt_or_config=json.dumps(nl_prop.prompt_or_config),
+                        natural_language_summary=nl_prop.natural_language_summary,
+                        approval_status="pending_approval",
+                        source_conversation_id=conversation_id,
+                        enabled=False,
+                    )
+                    db.add(pending_task)
+                    db.commit()
+                    db.refresh(pending_task)
+                    automation_proposal = _serialize_task(pending_task)
+                    log_activity(
+                        "automation",
+                        f"Proposed automation from chat: {pending_task.name}",
+                        details=nl_prop.natural_language_summary,
+                        severity="info",
+                        source_event="chat_nl_parser",
+                        status="pending_approval",
+                        related_task_id=pending_task.id,
+                        related_conversation_id=conversation_id,
+                        db=db,
+                    )
 
     sys_prompt_setting = db.query(AppSetting).filter(AppSetting.key == "system_prompt").first()
     base_sys_prompt = (
         conv.system_prompt
         or (json.loads(sys_prompt_setting.value_json) if sys_prompt_setting else "")
     )
-    memory_context = build_memory_context_block(db, query_text=req.content, limit=6)
+    # Build retrieval query from the last 2-3 turns, not just the latest message
+    recent_turn_texts = [
+        (m.content or "").strip()
+        for m in conv.messages[-5:]
+        if m.status != "error" and m.role in ("user", "assistant") and (m.content or "").strip()
+    ]
+    if req.content.strip() and (not recent_turn_texts or recent_turn_texts[-1] != req.content.strip()):
+        recent_turn_texts.append(req.content.strip())
+    retrieval_query = " ".join(recent_turn_texts[-5:])[:1600]
+    memory_context = build_memory_context_block(db, query_text=retrieval_query, limit=6)
     automation_note = ""
     if automation_proposal:
         automation_note = (
@@ -1254,6 +1311,13 @@ async def stream_conversation_message(
         except Exception as exc:
             logger.warning(f"Tool workflow error in chat stream: {exc}")
 
+    # Keep system_prompt strictly static for OpenAI prompt caching; place per-turn memories & notes in turn_context
+    static_system_prompt = (base_sys_prompt or "You are Baymax, a Windows 11 autonomous personal assistant.").strip()
+    per_turn_context = "\n\n".join(
+        part.strip()
+        for part in (memory_context, tool_context_block, automation_note, clarification_note, forget_note)
+        if part and part.strip()
+    )
     full_system_prompt = (
         base_sys_prompt + memory_context + tool_context_block + automation_note + clarification_note + forget_note
     ).strip()
@@ -1271,23 +1335,25 @@ async def stream_conversation_message(
         vs = str(_get_setting_val(db, "voice_speech_style", "natural"))
         ollama_sys_prompt = f"{full_system_prompt}{build_voice_mode_instructions(vd, vs)}".strip()
 
-    # Build message history cleanly before entering SSE generator
-    history_messages: List[Dict[str, str]] = []
-    if ollama_sys_prompt and not use_openai:
-        history_messages.append({"role": "system", "content": ollama_sys_prompt})
-
+    # Rolling conversation summarization when conversation exceeds turn/token thresholds
     db.refresh(conv)
-    for m in conv.messages[-24:]:
-        if m.status == "error":
-            continue
-        msg_text = m.content
-        if m.attachments:
-            att_blocks = [
-                f"\n\n--- Attached File: {att.get('name')} ---\n{att.get('content', '')[:8000]}"
-                for att in m.attachments
-            ]
-            msg_text += "".join(att_blocks)
-        history_messages.append({"role": m.role, "content": msg_text})
+    try:
+        await maybe_update_conversation_summary(db, conv)
+        db.refresh(conv)
+    except Exception as exc:
+        logger.debug(f"Rolling conversation summary skipped: {exc}")
+
+    history_messages_raw, conversation_summary_block = build_conversation_history_messages(conv)
+
+    # Build message history cleanly before entering SSE generator
+    history_messages: List[Dict[str, Any]] = []
+    if not use_openai:
+        ollama_sys = ollama_sys_prompt
+        if conversation_summary_block:
+            ollama_sys = f"{ollama_sys}\n\n{conversation_summary_block}".strip()
+        if ollama_sys:
+            history_messages.append({"role": "system", "content": ollama_sys})
+    history_messages.extend(history_messages_raw)
 
     # Create placeholder assistant message
     assistant_msg = Message(
@@ -1312,6 +1378,7 @@ async def stream_conversation_message(
 
         accumulated_content: List[str] = []
         accumulated_thinking: List[str] = []
+        turn_tool_activity: List[Dict[str, Any]] = []
         final_status = "completed"
         error_msg = None
         token_count = None
@@ -1328,10 +1395,12 @@ async def stream_conversation_message(
                     model=active_model,
                     conversation_id=conversation_id,
                     history_messages=history_messages,
-                    system_prompt=full_system_prompt or "You are Baymax, a Windows 11 autonomous personal assistant.",
+                    system_prompt=static_system_prompt,
                     task_goal=user_goal,
                     desktop_mode=desktop_mode_flag,
                     voice_mode=voice_mode_flag,
+                    turn_context=per_turn_context,
+                    conversation_summary=conversation_summary_block,
                 ):
                     etype = ev.get("type")
                     if etype == "token":
@@ -1350,6 +1419,8 @@ async def stream_conversation_message(
                         yield f"data: {json.dumps({'type': 'budget_update', 'budget': ev.get('budget')})}\n\n"
                     elif etype == "awaiting_approval":
                         final_status = "completed"
+                        if ev.get("tool_activity"):
+                            turn_tool_activity = list(ev["tool_activity"])
                         if ev.get("full_response") and not accumulated_content:
                             accumulated_content.append(ev["full_response"])
                         elif ev.get("full_response"):
@@ -1382,6 +1453,8 @@ async def stream_conversation_message(
                         yield f"data: {json.dumps({'type': 'error', 'error': error_msg})}\n\n"
                         break
                     elif etype == "loop_complete":
+                        if ev.get("tool_activity"):
+                            turn_tool_activity = list(ev["tool_activity"])
                         usage = ev.get("usage") or {}
                         token_count = usage.get("output_tokens")
                         duration_ms = int((time.perf_counter() - stream_start_perf) * 1000)
@@ -1448,6 +1521,7 @@ async def stream_conversation_message(
             if msg_rec:
                 msg_rec.content = full_text
                 msg_rec.thinking = full_thinking or None
+                msg_rec.tool_activity_json = json.dumps(turn_tool_activity, default=str)
                 msg_rec.status = final_status
                 msg_rec.error_message = error_msg
                 msg_rec.token_count = token_count
@@ -1464,6 +1538,22 @@ async def stream_conversation_message(
                 final_serialized = None
 
         yield f"data: {json.dumps({'type': 'done', 'message': final_serialized, **extra_done_meta})}\n\n"
+
+        # Background LLM memory extraction after each genuinely completed turn (skip paused-for-approval turns)
+        if final_status == "completed" and user_goal and not extra_done_meta.get("awaiting_approval_id"):
+            async def _bg_extract() -> None:
+                try:
+                    with SessionLocal() as ext_db:
+                        await extract_memories_llm(
+                            db=ext_db,
+                            user_message=user_goal,
+                            assistant_message=full_text,
+                            conversation_id=conversation_id,
+                        )
+                except Exception as exc:
+                    logger.debug(f"Background memory extraction error: {exc}")
+
+            asyncio.create_task(_bg_extract())
 
     return StreamingResponse(
         event_generator(),
@@ -1485,9 +1575,12 @@ async def list_memories(
     q: Optional[str] = Query(default=None),
     category: Optional[str] = Query(default=None),
     approved: Optional[bool] = Query(default=None),
+    include_superseded: bool = Query(default=False),
     db: Session = Depends(get_db),
 ):
     query = db.query(MemoryRecord)
+    if not include_superseded:
+        query = query.filter(MemoryRecord.superseded_by.is_(None))
     if category and category != "all":
         norm_cat = normalize_category(category)
         # Match both normalized Phase 03 category and legacy Phase 01 alias
@@ -1522,10 +1615,12 @@ async def create_memory(req: MemoryCreateRequest, db: Session = Depends(get_db))
         approved=req.approved,
         tags_json=json.dumps(req.tags),
     )
+    ensure_local_embedding(record)
     db.add(record)
     db.commit()
     db.refresh(record)
     sync_memory_fts(db, record)
+    sync_core_profile_from_memory(db, record)
     db.commit()
     log_activity(
         "memory",
@@ -1551,19 +1646,27 @@ async def update_memory(
     was_approved = record.approved
     if req.content is not None:
         record.content = req.content.strip()
+        record.embedding_blob = None
+        ensure_local_embedding(record)
     if req.category is not None:
         record.category = normalize_category(req.category)
     if req.retention is not None:
         record.retention = req.retention
     if req.importance is not None:
         record.importance = max(1, min(5, req.importance))
-    if req.approved is not None:
-        record.approved = req.approved
-    record.updated_at = utc_now()
-    db.commit()
-    db.refresh(record)
-    sync_memory_fts(db, record)
-    db.commit()
+    if req.tags is not None:
+        record.tags_json = json.dumps([str(t).strip().lower() for t in req.tags if str(t).strip()])
+    if req.approved is True and not was_approved:
+        approve_memory_record(db, record)
+    else:
+        if req.approved is not None:
+            record.approved = req.approved
+        record.updated_at = utc_now()
+        db.commit()
+        db.refresh(record)
+        sync_memory_fts(db, record)
+        sync_core_profile_from_memory(db, record)
+        db.commit()
     if not was_approved and record.approved:
         log_activity(
             "memory",
@@ -1594,6 +1697,42 @@ async def delete_memory(memory_id: str, db: Session = Depends(get_db)):
         db=db,
     )
     return {"deleted": True, "id": memory_id}
+
+
+@app.post("/api/memories/batch")
+async def batch_decide_memories(req: MemoryBatchRequest, db: Session = Depends(get_db)):
+    action = req.action.strip().lower()
+    if action not in ("approve", "reject"):
+        raise HTTPException(status_code=400, detail="Action must be 'approve' or 'reject'.")
+    if not req.ids:
+        return {"action": action, "processed": 0}
+
+    records = db.query(MemoryRecord).filter(MemoryRecord.id.in_(req.ids)).all()
+    processed = 0
+    for rec in records:
+        if action == "approve":
+            approve_memory_record(db, rec)
+            processed += 1
+        else:
+            remove_memory_fts(db, rec.id)
+            db.delete(rec)
+            processed += 1
+    if action == "reject":
+        db.commit()
+    log_activity(
+        "memory",
+        f"Batch {action}d {processed} memory candidate(s)",
+        severity="success" if action == "approve" else "info",
+        source_event="memory_inbox_batch",
+        status="completed",
+        db=db,
+    )
+    return {"action": action, "processed": processed}
+
+
+@app.post("/api/memories/consolidate")
+async def trigger_memory_consolidation(db: Session = Depends(get_db)):
+    return consolidate_memories(db, force_weekly_digest=False)
 
 
 # ---------------------------------------------------------------------------
@@ -2167,6 +2306,8 @@ async def configure_integration(
 
     db.commit()
     db.refresh(rec)
+    invalidate_tool_schema_cache()
+    invalidate_turn_context_cache()
     return {
         "id": rec.id,
         "status": rec.status,
@@ -2369,6 +2510,8 @@ async def disconnect_integration(integration_id: str, db: Session = Depends(get_
         rec.status = "disconnected"
 
     db.commit()
+    invalidate_tool_schema_cache()
+    invalidate_turn_context_cache()
     log_activity("integration", f"Disconnected integration: {rec.name}", severity="info", db=db)
     return {"disconnected": True, "id": integration_id}
 
@@ -2415,13 +2558,7 @@ async def reload_scheduler_endpoint(db: Session = Depends(get_db)):
 
 @app.get("/api/settings")
 async def get_all_settings(db: Session = Depends(get_db)):
-    rows = db.query(AppSetting).all()
-    settings_dict = {}
-    for r in rows:
-        try:
-            settings_dict[r.key] = json.loads(r.value_json)
-        except Exception:
-            settings_dict[r.key] = r.value_json
+    settings_dict = get_all_cached_settings(db)
     settings_dict["has_cloud_api_key"] = bool(get_secret("cloud_provider_api_key"))
     settings_dict["has_openai_api_key"] = has_openai_api_key()
     settings_dict["has_picovoice_access_key"] = bool(get_secret("picovoice_access_key"))
@@ -2452,6 +2589,8 @@ async def update_settings(req: SettingsUpdateRequest, db: Session = Depends(get_
             delete_secret("cloud_provider_api_key")
 
     db.commit()
+    invalidate_settings_cache()
+    invalidate_tool_schema_cache()
     if voice_dirty:
         voice_coordinator.reload_from_db()
     log_activity("system", "Updated Baymax application settings", severity="info", db=db)
@@ -2798,6 +2937,8 @@ async def speak_tts_endpoint(req: TTSSpeakRequest, db: Session = Depends(get_db)
 @app.websocket("/ws/tts")
 async def tts_binary_websocket(ws: WebSocket):
     """Duplex real-time TTS WebSocket: receives text tokens/cancel, streams JSON phrase_meta + raw PCM16 binary frames."""
+    if not await authenticate_websocket(ws):
+        return
     await ws.accept()
     send_lock = asyncio.Lock()
     active_pump: Optional[asyncio.Task[None]] = None
@@ -2995,6 +3136,8 @@ async def save_picovoice_key_endpoint(req: PicovoiceKeyRequest):
 @app.websocket("/ws/voice")
 async def voice_ui_websocket(ws: WebSocket):
     """Push live wake-word state, STT activity, transcripts, responses, and follow-up timers to UI tabs."""
+    if not await authenticate_websocket(ws):
+        return
     await ws.accept()
     await voice_coordinator.register_ui_client(ws)
     try:
@@ -3013,6 +3156,8 @@ async def voice_ui_websocket(ws: WebSocket):
 @app.websocket("/ws/voice/worker")
 async def voice_worker_websocket(ws: WebSocket):
     """Bridge dedicated user-session Voice Daemon (Session > 0) to persistent Baymax Backend."""
+    if not await authenticate_websocket(ws):
+        return
     await ws.accept()
     try:
         hello_raw = await ws.receive_text()
@@ -3031,6 +3176,22 @@ async def voice_worker_websocket(ws: WebSocket):
 
 
 # ---------------------------------------------------------------------------
+# Mount Modular Domain APIRouters (Triggers, Feedback, MCP, Multi-Account/Notion)
+# ---------------------------------------------------------------------------
+from backend.api.routers.feedback import router as feedback_router
+from backend.api.routers.integrations_extra import router as integrations_extra_router
+from backend.api.routers.mcp import router as mcp_router
+from backend.api.routers.triggers import router as triggers_router
+from backend.modules.api import router as modules_router
+
+app.include_router(triggers_router)
+app.include_router(feedback_router)
+app.include_router(mcp_router)
+app.include_router(integrations_extra_router)
+app.include_router(modules_router)
+
+
+# ---------------------------------------------------------------------------
 # Serve Compiled Web Interface (Single-Port Local & Remote Hosting)
 # ---------------------------------------------------------------------------
 
@@ -3040,9 +3201,19 @@ if (WEB_DIST_DIR / "assets").exists():
 
 
 @app.get("/")
-async def serve_spa_index():
+async def serve_spa_index(request: Request, db: Session = Depends(get_db)):
+    timeout_minutes = _get_setting_val(db, "session_timeout_minutes", 480)
+    try:
+        timeout_int = int(timeout_minutes)
+    except Exception:
+        timeout_int = 480
+
     index_file = WEB_DIST_DIR / "index.html"
     if index_file.exists():
-        return FileResponse(str(index_file))
-    return {"service": "Baymax API", "status": "ok", "ui": "Run npm run build in apps/web"}
+        response: Response = FileResponse(str(index_file))
+    else:
+        response = JSONResponse({"service": "Baymax API", "status": "ok", "ui": "Run npm run build in apps/web"})
+
+    set_spa_auth_cookie(response, request, session_timeout_minutes=timeout_int)
+    return response
 

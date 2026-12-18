@@ -12,6 +12,7 @@ from httpx import ASGITransport, AsyncClient, MockTransport
 from backend.agents.orchestrator import run_multi_step_tool_workflow
 from backend.agents.tools import decide_tool_approval, request_or_execute_tool
 from backend.api.main import app
+from backend.security.credentials import get_or_create_api_token
 from backend.db.database import (
     AppSetting,
     IntegrationConfig,
@@ -155,7 +156,7 @@ async def test_tool_framework_tiers_validation_expiry_tamper_and_kill_switch(
             await decide_tool_approval(db, queued_exp["approval_id"], approve=True)
 
     # 5. Global external tools kill switch & secret redaction
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8420", headers={"Authorization": f"Bearer {get_or_create_api_token()}"}) as client:
         toggle_off = await client.post("/api/tools/global-toggle", json={"enabled": False})
         assert toggle_off.status_code == 200
         assert toggle_off.json()["external_tools_enabled"] is False
@@ -274,7 +275,7 @@ async def test_canvas_adapter_pagination_snapshot_diff_and_overview(
 
     _patch_outbound_httpx(monkeypatch, _canvas_handler)
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8420", headers={"Authorization": f"Bearer {get_or_create_api_token()}"}) as client:
         cfg_res = await client.post(
             "/api/integrations/canvas_lms/configure",
             json={"config": {"base_url": "https://canvas.example.edu"}, "secret_token": "canvas_pat_abc"},
@@ -343,7 +344,7 @@ async def test_google_oauth_pkce_exchange_refresh_and_revocation(
 
     _patch_outbound_httpx(monkeypatch, _google_auth_handler)
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8420", headers={"Authorization": f"Bearer {get_or_create_api_token()}"}) as client:
         save_res = await client.post(
             "/api/integrations/google/client",
             json={"client_id": "12345.apps.googleusercontent.com"},

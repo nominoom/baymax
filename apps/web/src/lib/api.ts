@@ -21,6 +21,7 @@ const API_BASE = '/api';
 
 async function fetchJson<T>(url: string, options?: RequestInit): Promise<T> {
   const res = await fetch(`${API_BASE}${url}`, {
+    credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json', ...(options?.headers || {}) },
     ...options,
   });
@@ -57,6 +58,7 @@ export const api = {
     form.append('file', blob, filename);
     const res = await fetch(`${API_BASE}/stt/transcribe`, {
       method: 'POST',
+      credentials: 'same-origin',
       body: form,
     });
     if (!res.ok) {
@@ -163,6 +165,12 @@ export const api = {
   deleteMemory: (id: string) =>
     fetchJson<{ deleted: boolean }>(`/memories/${id}`, {
       method: 'DELETE',
+    }),
+
+  batchDecideMemories: (ids: string[], action: 'approve' | 'reject') =>
+    fetchJson<{ action: string; processed: number }>('/memories/batch', {
+      method: 'POST',
+      body: JSON.stringify({ ids, action }),
     }),
 
   getAutomations: () =>
@@ -658,6 +666,7 @@ export async function streamChatMessage(params: {
     `${API_BASE}/conversations/${params.conversationId}/messages/stream`,
     {
       method: 'POST',
+      credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         content: params.content,

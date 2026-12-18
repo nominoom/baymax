@@ -24,6 +24,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from backend.core.config import logger, settings  # noqa: E402
+from backend.security.credentials import get_or_create_api_token  # noqa: E402
 from backend.services.voice.capture import (  # noqa: E402
     MicrophoneCaptureLoop,
     is_interactive_windows_session,
@@ -208,7 +209,25 @@ class UserSessionVoiceWorker:
         self._loop = asyncio.get_running_loop()
         while not self._stop_requested:
             try:
-                async with websockets.connect(self.backend_ws_url, ping_interval=20, ping_timeout=20) as ws:
+                api_token = get_or_create_api_token()
+                ws_headers = {
+                    "Authorization": f"Bearer {api_token}",
+                    "Origin": f"http://127.0.0.1:{settings.port}",
+                }
+                connect_kwargs: Dict[str, Any] = {"ping_interval": 20, "ping_timeout": 20}
+                try:
+                    ws_ctx = websockets.connect(
+                        self.backend_ws_url,
+                        additional_headers=ws_headers,
+                        **connect_kwargs,
+                    )
+                except TypeError:
+                    ws_ctx = websockets.connect(
+                        self.backend_ws_url,
+                        extra_headers=ws_headers,
+                        **connect_kwargs,
+                    )
+                async with ws_ctx as ws:
                     self._ws = ws
                     await ws.send(
                         json.dumps(

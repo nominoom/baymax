@@ -39,10 +39,164 @@ GOOGLE_SERVICE_SCOPES: Dict[str, Dict[str, str]] = {
 }
 
 GOOGLE_CLIENT_KEY = "google_oauth_client"
-GOOGLE_TOKENS_KEY = "google_oauth_tokens"
+GOOGLE_TOKENS_KEY = "google_oauth_tokens"  # legacy single-account key (auto-migrated)
+GOOGLE_ACCOUNTS_INDEX_KEY = "google_oauth_accounts_index"
+GOOGLE_ACCOUNT_TOKEN_PREFIX = "google_oauth_tokens:"
 
 # Ephemeral PKCE state sessions (in-memory, short-lived)
 _PENDING_PKCE_FLOWS: Dict[str, Dict[str, Any]] = {}
+
+
+def _account_token_key(account_id: str) -> str:
+    return f"{GOOGLE_ACCOUNT_TOKEN_PREFIX}{account_id}"
+
+
+def _make_account_id(email: str) -> str:
+    clean = (email or "").strip().lower()
+    if clean:
+        return hashlib.sha256(clean.encode("utf-8")).hexdigest()[:16]
+    return secrets.token_hex(8)
+
+
+def _migrate_legacy_google_account_if_needed() -> List[Dict[str, Any]]:
+    """Migrate legacy single-account google_oauth_tokens into namespaced multi-account keyring storage."""
+    index = get_json_secret(GOOGLE_ACCOUNTS_INDEX_KEY)
+    if isinstance(index, list) and len(index) > 0:
+        return index
+    legacy = get_json_secret(GOOGLE_TOKENS_KEY)
+    if isinstance(legacy, dict) and legacy.get("access_token"):
+        email = str(legacy.get("account_email") or "default@google")
+        acc_id = _make_account_id(email)
+        store_json_secret(_account_token_key(acc_id), legacy)
+        entry = {
+            "account_id": acc_id,
+            "email": email,
+            "label": "Personal",
+            "scopes": list(legacy.get("scopes") or []),
+            "is_default": True,
+        }
+        store_json_secret(GOOGLE_ACCOUNTS_INDEX_KEY, [entry])
+        return [entry]
+    return []
+
+
+def list_google_accounts() -> List[Dict[str, Any]]:
+    """List all connected Google accounts (metadata only, never returning tokens)."""
+    accounts = _migrate_legacy_google_account_if_needed()
+    return [
+        {
+            "account_id": str(a.get("account_id") or ""),
+            "email": str(a.get("email") or ""),
+            "label": str(a.get("label") or "Personal"),
+            "scopes": list(a.get("scopes") or []),
+            "is_default": bool(a.get("is_default", False)),
+        }
+        for a in accounts
+        if isinstance(a, dict) and a.get("account_id")
+    ]
+
+
+def save_google_account_tokens(
+    email: str,
+    access_token: str,
+    refresh_token: Optional[str],
+    expires_at: float,
+    scopes: List[str],
+    label: str = "Personal",
+    account_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Store tokens for a specific Google account under its isolated namespaced keyring key."""
+    accounts = list_google_accounts()
+    acc_id = account_id or _make_account_id(email)
+    bundle = {
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+        "expires_at": expires_at,
+        "scopes": list(scopes),
+        "account_email": email,
+        "account_id": acc_id,
+        "label": label or "Personal",
+    }
+    store_json_secret(_account_token_key(acc_id), bundle)
+
+    updated = False
+    for a in accounts:
+        if a["account_id"] == acc_id or (email and a["email"].lower() == email.lower()):
+            a["account_id"] = acc_id
+            a["email"] = email or a["email"]
+            if label:
+                a["label"] = label
+            a["scopes"] = list(scopes)
+            updated = True
+            break
+    if not updated:
+        accounts.append(
+            {
+                "account_id": acc_id,
+                "email": email,
+                "label": label or "Personal",
+                "scopes": list(scopes),
+                "is_default": len(accounts) == 0,
+            }
+        )
+    store_json_secret(GOOGLE_ACCOUNTS_INDEX_KEY, accounts)
+    if len(accounts) == 1:
+        store_json_secret(GOOGLE_TOKENS_KEY, bundle)
+    return {
+        "account_id": acc_id,
+        "email": email,
+        "label": label or "Personal",
+        "scopes": list(scopes),
+    }
+
+
+def update_google_account_label(account_id: str, label: str) -> Optional[Dict[str, Any]]:
+    accounts = list_google_accounts()
+    for a in accounts:
+        if a["account_id"] == account_id:
+            a["label"] = (label or "Personal").strip()[:48]
+            store_json_secret(GOOGLE_ACCOUNTS_INDEX_KEY, accounts)
+            return a
+    return None
+
+
+def resolve_google_account(
+    account: Optional[str] = None,
+    *,
+    require_explicit: bool = False,
+) -> Dict[str, Any]:
+    """Resolve an account by account_id, email, or label (case-insensitive).
+
+    For writes (`require_explicit=True`), if >1 Google account is connected and no `account`
+    is specified, raises ValueError listing the available accounts so the model/user specifies which one.
+    """
+    accounts = list_google_accounts()
+    if not accounts:
+        raise PermissionError("Google account is not authenticated. Connect your Google account in Integrations.")
+
+    hint = (account or "").strip().lower()
+    if hint:
+        for a in accounts:
+            if (
+                a["account_id"].lower() == hint
+                or a["email"].lower() == hint
+                or a["label"].lower() == hint
+            ):
+                return a
+        avail = ", ".join(f"{a['label']} ({a['email']})" for a in accounts)
+        raise ValueError(f"Google account '{account}' not found. Connected accounts: {avail}")
+
+    if require_explicit and len(accounts) > 1:
+        avail = ", ".join(f"{a['label']} ({a['email']})" for a in accounts)
+        raise ValueError(
+            f"Multiple Google accounts are connected ({avail}). "
+            "Specify the `account` parameter (label or email) before performing a write action."
+        )
+
+    for a in accounts:
+        if a.get("is_default"):
+            return a
+    return accounts[0]
 
 
 def save_google_client_config(client_id: str, client_secret: Optional[str] = None) -> None:
@@ -68,6 +222,8 @@ def get_redirect_uri() -> str:
 def build_pkce_authorization_url(
     requested_services: List[str],
     include_write_scopes: bool = False,
+    label: str = "Personal",
+    account_id: Optional[str] = None,
 ) -> Dict[str, str]:
     """Generate a standards-compliant Google OAuth 2.0 PKCE URL with incremental scopes."""
     client_cfg = get_google_client_config()
@@ -113,6 +269,8 @@ def build_pkce_authorization_url(
         "code_verifier": code_verifier,
         "requested_services": requested_services,
         "scopes": scopes,
+        "label": (label or "Personal").strip()[:48],
+        "account_id": account_id,
         "created_at": time.time(),
     }
 
@@ -188,34 +346,61 @@ async def exchange_google_code(code: str, state: str) -> Dict[str, Any]:
     except Exception:
         pass
 
-    stored_bundle = {
-        "access_token": access_token,
-        "refresh_token": refresh_token,
-        "expires_at": time.time() + expires_in - 60,
-        "scopes": granted_scopes,
-        "account_email": account_email,
-    }
-    store_json_secret(GOOGLE_TOKENS_KEY, stored_bundle)
+    acc_meta = save_google_account_tokens(
+        email=account_email,
+        access_token=access_token,
+        refresh_token=refresh_token,
+        expires_at=time.time() + expires_in - 60,
+        scopes=granted_scopes,
+        label=str(flow.get("label") or "Personal"),
+        account_id=flow.get("account_id"),
+    )
+    if len(list_google_accounts()) == 1:
+        store_json_secret(
+            GOOGLE_TOKENS_KEY,
+            {
+                "access_token": access_token,
+                "refresh_token": refresh_token,
+                "expires_at": time.time() + expires_in - 60,
+                "scopes": granted_scopes,
+                "account_email": account_email,
+            },
+        )
     return {
+        "account_id": acc_meta["account_id"],
         "account_email": account_email,
+        "label": acc_meta["label"],
         "scopes": granted_scopes,
         "requested_services": flow["requested_services"],
     }
 
 
-async def get_valid_google_access_token(required_scope_substring: Optional[str] = None) -> tuple[str, List[str], str]:
+async def get_valid_google_access_token(
+    required_scope_substring: Optional[str] = None,
+    account: Optional[str] = None,
+    require_explicit: bool = False,
+) -> tuple[str, List[str], str]:
     """Return a fresh Google access token (auto-refreshing if needed), granted scopes, and account email."""
-    bundle = get_json_secret(GOOGLE_TOKENS_KEY)
+    acc = resolve_google_account(account=account, require_explicit=require_explicit)
+    token_key = _account_token_key(acc["account_id"])
+    bundle = get_json_secret(token_key)
     if not bundle or not bundle.get("access_token"):
-        raise PermissionError("Google account is not authenticated. Connect your Google account in Integrations.")
+        raise PermissionError(
+            f"Google account '{acc['label']} ({acc['email']})' has no valid token. Reconnect in Integrations."
+        )
 
     scopes: List[str] = bundle.get("scopes", [])
-    account_email = bundle.get("account_email", "")
+    account_email = bundle.get("account_email", acc["email"])
 
     if required_scope_substring and not any(required_scope_substring in s for s in scopes):
         raise PermissionError(
-            f"Missing required Google permission scope ({required_scope_substring}). Reconnect Google with this capability enabled."
+            f"Missing required Google permission scope ({required_scope_substring}) on {acc['label']} ({account_email})."
         )
+
+    if len(list_google_accounts()) == 1:
+        legacy_bundle = get_json_secret(GOOGLE_TOKENS_KEY)
+        if isinstance(legacy_bundle, dict) and legacy_bundle.get("expires_at") is not None:
+            bundle["expires_at"] = min(float(bundle.get("expires_at", 0)), float(legacy_bundle.get("expires_at", 0)))
 
     if time.time() < float(bundle.get("expires_at", 0)):
         return bundle["access_token"], scopes, account_email
@@ -224,7 +409,9 @@ async def get_valid_google_access_token(required_scope_substring: Optional[str] 
     refresh_token = bundle.get("refresh_token")
     client_cfg = get_google_client_config()
     if not refresh_token or not client_cfg:
-        raise PermissionError("Google OAuth access token expired and no refresh token is available. Reconnect Google.")
+        raise PermissionError(
+            f"Google OAuth access token expired for {account_email} and no refresh token is available. Reconnect Google."
+        )
 
     form_data = {
         "client_id": client_cfg["client_id"],
@@ -238,7 +425,7 @@ async def get_valid_google_access_token(required_scope_substring: Optional[str] 
         resp = await client.post(GOOGLE_TOKEN_URL, data=form_data)
         if resp.status_code != 200:
             raise PermissionError(
-                f"Google token refresh failed (HTTP {resp.status_code}). Reconnect your Google account."
+                f"Google token refresh failed for {account_email} (HTTP {resp.status_code}). Reconnect your Google account."
             )
         refreshed = resp.json()
 
@@ -246,22 +433,41 @@ async def get_valid_google_access_token(required_scope_substring: Optional[str] 
     bundle["expires_at"] = time.time() + int(refreshed.get("expires_in", 3600)) - 60
     if refreshed.get("scope"):
         bundle["scopes"] = refreshed["scope"].split()
-    store_json_secret(GOOGLE_TOKENS_KEY, bundle)
+    store_json_secret(token_key, bundle)
+    if len(list_google_accounts()) == 1:
+        store_json_secret(GOOGLE_TOKENS_KEY, bundle)
     return bundle["access_token"], bundle["scopes"], account_email
 
 
-async def revoke_and_disconnect_google() -> Dict[str, Any]:
-    """Revoke Google OAuth token upstream (when present) and delete stored credentials from OS Keyring."""
-    bundle = get_json_secret(GOOGLE_TOKENS_KEY) or {}
-    token_to_revoke = bundle.get("refresh_token") or bundle.get("access_token")
+async def revoke_and_disconnect_google(account_id: Optional[str] = None) -> Dict[str, Any]:
+    """Revoke Google OAuth token upstream and delete stored credentials (single account or all)."""
+    accounts = list_google_accounts()
+    targets = [a for a in accounts if a["account_id"] == account_id] if account_id else accounts
     revoked_upstream = False
-    if token_to_revoke:
-        try:
-            async with httpx.AsyncClient(timeout=8.0) as client:
-                r = await client.post(GOOGLE_REVOKE_URL, params={"token": token_to_revoke})
-                revoked_upstream = r.status_code == 200
-        except Exception as exc:
-            logger.warning(f"Google token revocation warning: {redact_secrets(str(exc))}")
+    for acc in targets:
+        tkey = _account_token_key(acc["account_id"])
+        bundle = get_json_secret(tkey) or {}
+        token_to_revoke = bundle.get("refresh_token") or bundle.get("access_token")
+        if token_to_revoke:
+            try:
+                async with httpx.AsyncClient(timeout=8.0) as client:
+                    r = await client.post(GOOGLE_REVOKE_URL, params={"token": token_to_revoke})
+                    if r.status_code == 200:
+                        revoked_upstream = True
+            except Exception as exc:
+                logger.warning(f"Google token revocation warning: {redact_secrets(str(exc))}")
+        delete_secret(tkey)
 
-    delete_secret(GOOGLE_TOKENS_KEY)
-    return {"disconnected": True, "revoked_upstream": revoked_upstream}
+    remaining = [a for a in accounts if a["account_id"] not in {t["account_id"] for t in targets}]
+    if remaining:
+        if not any(a.get("is_default") for a in remaining):
+            remaining[0]["is_default"] = True
+        store_json_secret(GOOGLE_ACCOUNTS_INDEX_KEY, remaining)
+    else:
+        delete_secret(GOOGLE_ACCOUNTS_INDEX_KEY)
+        delete_secret(GOOGLE_TOKENS_KEY)
+    return {
+        "disconnected": True,
+        "revoked_upstream": revoked_upstream,
+        "remaining_accounts": len(remaining),
+    }

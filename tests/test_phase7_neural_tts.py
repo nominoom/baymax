@@ -127,7 +127,9 @@ async def test_streaming_tts_session_lookahead_and_instant_cancellation():
 @pytest.mark.asyncio
 async def test_tts_rest_endpoints_benchmark_and_binary_websocket():
     init_db()
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    from backend.security.credentials import get_or_create_api_token
+    auth_headers = {"Authorization": f"Bearer {get_or_create_api_token()}"}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8420", headers=auth_headers) as client:
         st = await client.get("/api/tts/status")
         assert st.status_code == 200
         assert st.json()["kokoro_available"] is True
@@ -150,8 +152,9 @@ async def test_tts_rest_endpoints_benchmark_and_binary_websocket():
         assert b["kokoro"]["avg_rtf"] > 0
 
     # Verify duplex binary PCM16 WebSocket streaming end-to-end
-    with TestClient(app) as ws_client:
-        with ws_client.websocket_connect("/ws/tts") as ws:
+    ws_headers = {**auth_headers, "Host": "127.0.0.1:8420", "Origin": "http://127.0.0.1:8420"}
+    with TestClient(app, base_url="http://127.0.0.1:8420", headers=auth_headers) as ws_client:
+        with ws_client.websocket_connect("/ws/tts", headers=ws_headers) as ws:
             ws.send_text(json.dumps({"action": "start", "utterance_id": "ws_test_1"}))
             start_frame = json.loads(ws.receive_text())
             assert start_frame["type"] == "audio_start"

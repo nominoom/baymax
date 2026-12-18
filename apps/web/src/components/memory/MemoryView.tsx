@@ -39,6 +39,10 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ onMemoryChanged }) => {
   const [newCategory, setNewCategory] = useState('preferences');
   const [newRetention, setNewRetention] = useState('permanent');
   const [newImportance, setNewImportance] = useState(4);
+  const [newIsCore, setNewIsCore] = useState(false);
+
+  const [selectedInboxIds, setSelectedInboxIds] = useState<string[]>([]);
+  const [autoApproveNonSensitive, setAutoApproveNonSensitive] = useState(false);
 
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingContent, setEditingContent] = useState('');
@@ -58,6 +62,33 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ onMemoryChanged }) => {
     return () => clearTimeout(t);
   }, [searchQuery, selectedCategory]);
 
+  useEffect(() => {
+    api
+      .getSettings()
+      .then((s) => setAutoApproveNonSensitive(Boolean(s.memory_auto_approve_non_sensitive)))
+      .catch(() => {});
+  }, []);
+
+  const handleToggleAutoApprove = async (checked: boolean) => {
+    setAutoApproveNonSensitive(checked);
+    await api.updateSettings({ memory_auto_approve_non_sensitive: checked });
+  };
+
+  const handleBatchAction = async (action: 'approve' | 'reject') => {
+    const targetIds = selectedInboxIds.length > 0 ? selectedInboxIds : candidates.map((c) => c.id);
+    if (targetIds.length === 0) return;
+    await api.batchDecideMemories(targetIds, action);
+    setSelectedInboxIds([]);
+    await loadMemories();
+    onMemoryChanged?.();
+  };
+
+  const toggleInboxSelection = (id: string) => {
+    setSelectedInboxIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  };
+
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newContent.trim()) return;
@@ -68,8 +99,10 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ onMemoryChanged }) => {
       retention: newRetention,
       importance: newImportance,
       approved: true,
+      tags: newIsCore ? ['core'] : [],
     });
     setNewContent('');
+    setNewIsCore(false);
     setShowCreate(false);
     await loadMemories();
     onMemoryChanged?.();
@@ -189,20 +222,31 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ onMemoryChanged }) => {
               />
             </div>
           </div>
-          <div className="flex justify-end gap-2">
-            <button
-              type="button"
-              onClick={() => setShowCreate(false)}
-              className="px-3 py-1.5 rounded-lg bg-slate-800 text-xs text-slate-300"
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              className="px-4 py-1.5 rounded-lg bg-blue-600 text-xs text-white font-medium"
-            >
-              Save Memory
-            </button>
+          <div className="flex items-center justify-between gap-2">
+            <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={newIsCore}
+                onChange={(e) => setNewIsCore(e.target.checked)}
+                className="rounded bg-slate-900 border-slate-700"
+              />
+              <span>Tag as Core Profile fact (always injected into Baymax&apos;s static profile)</span>
+            </label>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowCreate(false)}
+                className="px-3 py-1.5 rounded-lg bg-slate-800 text-xs text-slate-300"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="px-4 py-1.5 rounded-lg bg-blue-600 text-xs text-white font-medium"
+              >
+                Save Memory
+              </button>
+            </div>
           </div>
         </form>
       )}
@@ -232,32 +276,91 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ onMemoryChanged }) => {
         </select>
       </div>
 
-      {/* Candidate Memories Awaiting User Approval */}
-      {candidates.length > 0 && (
-        <div className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/30 space-y-3">
-          <div className="flex items-center justify-between">
+      {/* Memory Inbox Controls & Pending Candidates */}
+      <div className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/30 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-0.5">
             <span className="text-xs font-semibold text-amber-200 uppercase tracking-wider">
-              Pending Memory Suggestions Awaiting Approval ({candidates.length})
+              Memory Inbox ({candidates.length} pending)
             </span>
+            <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={autoApproveNonSensitive}
+                onChange={(e) => handleToggleAutoApprove(e.target.checked)}
+                className="rounded bg-slate-900 border-slate-700"
+              />
+              <span>Auto-approve non-sensitive categories (sensitive credentials/PII always require review)</span>
+            </label>
           </div>
+          {candidates.length > 0 && (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() =>
+                  setSelectedInboxIds(
+                    selectedInboxIds.length === candidates.length ? [] : candidates.map((c) => c.id)
+                  )
+                }
+                className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs"
+              >
+                {selectedInboxIds.length === candidates.length ? 'Clear Selection' : 'Select All'}
+              </button>
+              <button
+                type="button"
+                onClick={() => handleBatchAction('approve')}
+                className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-xs flex items-center gap-1"
+              >
+                <Check className="w-3 h-3" /> Approve ({selectedInboxIds.length || candidates.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => handleBatchAction('reject')}
+                className="px-2.5 py-1 rounded bg-rose-600/20 hover:bg-rose-600/30 text-rose-300 text-xs flex items-center gap-1"
+              >
+                <X className="w-3 h-3" /> Reject ({selectedInboxIds.length || candidates.length})
+              </button>
+            </div>
+          )}
+        </div>
+
+        {candidates.length === 0 ? (
+          <div className="text-xs text-slate-400">No pending memory suggestions in your inbox.</div>
+        ) : (
           <div className="space-y-2">
             {candidates.map((cand) => (
               <div
                 key={cand.id}
                 className="p-3 rounded-lg bg-[#090d16] border border-amber-500/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
               >
-                <div className="space-y-1">
-                  <div className="flex items-center gap-2">
-                    <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300">
-                      {cand.category}
-                    </span>
-                    {cand.sensitivity === 'sensitive' && (
-                      <span className="inline-flex items-center gap-1 text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300">
-                        <AlertTriangle className="w-3 h-3" /> Sensitive Info Detected
+                <div className="flex items-start gap-2.5">
+                  <input
+                    type="checkbox"
+                    checked={selectedInboxIds.includes(cand.id)}
+                    onChange={() => toggleInboxSelection(cand.id)}
+                    className="mt-1 rounded bg-slate-900 border-slate-700"
+                  />
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300">
+                        {cand.category}
                       </span>
-                    )}
+                      <span className="text-[10px] font-mono text-slate-400">
+                        Importance {cand.importance}/5
+                      </span>
+                      {(cand as any).expires_at && (
+                        <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-blue-500/15 text-blue-300">
+                          Expires {new Date((cand as any).expires_at).toLocaleDateString()}
+                        </span>
+                      )}
+                      {cand.sensitivity === 'sensitive' && (
+                        <span className="inline-flex items-center gap-1 text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300">
+                          <AlertTriangle className="w-3 h-3" /> Sensitive Info Detected
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs text-slate-200">{cand.content}</p>
                   </div>
-                  <p className="text-xs text-slate-200">{cand.content}</p>
                 </div>
                 <div className="flex items-center gap-1.5 shrink-0">
                   <button
@@ -276,8 +379,8 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ onMemoryChanged }) => {
               </div>
             ))}
           </div>
-        </div>
-      )}
+        )}
+      </div>
 
       {/* Approved Memories List */}
       <div className="space-y-2.5">

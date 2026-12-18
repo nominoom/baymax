@@ -8,6 +8,7 @@ import { AutomationsView } from './components/automations/AutomationsView';
 import { MemoryView } from './components/memory/MemoryView';
 import { ActivityView } from './components/activity/ActivityView';
 import { IntegrationsView } from './components/integrations/IntegrationsView';
+import { ModulesView } from './components/modules/ModulesView';
 import { SystemView } from './components/system/SystemView';
 import { SettingsView } from './components/settings/SettingsView';
 import { BaymaxFaceState, NavSection } from './types';
@@ -171,6 +172,8 @@ const BaymaxWorkspaceShell: React.FC = () => {
         {activeSection === 'integrations' && (
           <IntegrationsView onApprovalUpdated={refreshTelemetry} />
         )}
+
+        {activeSection === 'modules' && <ModulesView />}
 
         {activeSection === 'system' && <SystemView />}
 

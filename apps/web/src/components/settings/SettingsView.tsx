@@ -398,6 +398,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <span className="text-slate-400">
                   {budgetSummary.request_count ?? 0} calls · {(budgetSummary.tokens?.input ?? 0).toLocaleString()} in /{' '}
                   {(budgetSummary.tokens?.output ?? 0).toLocaleString()} out · {(budgetSummary.tokens?.cache_read ?? 0).toLocaleString()} cached
+                  {typeof budgetSummary.cache_hit_rate_percent === 'number'
+                    ? ` (${budgetSummary.cache_hit_rate_percent.toFixed(1)}% hit)`
+                    : ''}
                 </span>
               </div>
               <div className="w-full h-1.5 bg-slate-800 rounded overflow-hidden">
@@ -511,6 +514,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               rows={3}
               value={settings.system_prompt || ''}
               onChange={(e) => updateField('system_prompt', e.target.value)}
+              className="w-full px-3 py-2 rounded-lg bg-[#090d16] border border-[#1e2b45] text-xs text-slate-200"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs text-slate-400 mb-1">
+              Core Profile (Static Context: who you are, school, standing preferences)
+            </label>
+            <textarea
+              rows={3}
+              value={settings.core_profile || ''}
+              onChange={(e) => updateField('core_profile', e.target.value)}
+              placeholder="e.g. Name, university/major, classes, standing preferences (kept static for prompt caching)..."
               className="w-full px-3 py-2 rounded-lg bg-[#090d16] border border-[#1e2b45] text-xs text-slate-200"
             />
           </div>
@@ -667,17 +683,25 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <span>Propose candidate memories from conversations for approval</span>
             </label>
 
-            <label className="flex items-center gap-2.5 p-3 rounded-lg bg-[#090d16] border border-[#1a263e] cursor-pointer">
+            <div className="p-3 rounded-lg bg-[#090d16] border border-[#1a263e] flex items-center justify-between gap-3">
+              <div>
+                <div className="text-slate-200">Local API Session Cookie Timeout (min)</div>
+                <div className="text-[11px] text-slate-500">
+                  Per-install token auth is always enforced (HttpOnly, SameSite=Strict)
+                </div>
+              </div>
               <input
-                type="checkbox"
-                checked={Boolean(settings.remote_auth_required)}
+                type="number"
+                min={15}
+                max={10080}
+                step={15}
+                value={settings.session_timeout_minutes ?? 480}
                 onChange={(e) =>
-                  updateField('remote_auth_required', e.target.checked)
+                  updateField('session_timeout_minutes', Math.max(15, Number(e.target.value) || 480))
                 }
-                className="rounded bg-slate-900 border-slate-700"
+                className="w-24 px-2.5 py-1 rounded bg-[#101827] border border-[#1e2b45] text-xs font-mono text-slate-200"
               />
-              <span>Require authentication for Tailscale / remote web sessions</span>
-            </label>
+            </div>
 
             <label className="flex items-center gap-2.5 p-3 rounded-lg bg-[#090d16] border border-[#1a263e] cursor-pointer">
               <input
@@ -814,7 +838,49 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               />
               <span>High-Pass Noise Filter (80 Hz)</span>
             </label>
+
+            <label className="flex items-center gap-2.5 p-3 rounded-lg bg-[#090d16] border border-[#1a263e] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={Boolean(settings.voice_allow_destructive_approvals)}
+                onChange={(e) =>
+                  updateField('voice_allow_destructive_approvals', e.target.checked)
+                }
+                className="rounded bg-slate-900 border-slate-700"
+              />
+              <span>Allow Voice Approval for Destructive Actions (off by default)</span>
+            </label>
           </div>
+
+          {/* Rolling p50 / p95 Voice Pipeline Latency Metrics */}
+          {(voiceStatus as any)?.latency_percentiles && (
+            <div className="p-3 rounded-lg bg-[#090d16] border border-[#1a263e] space-y-2">
+              <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                Voice Pipeline Latency (Rolling p50 / p95 ms)
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2 text-[11px] font-mono">
+                {[
+                  ['time_to_first_audio_ms', 'First Audio'],
+                  ['endpointing_ms', 'Endpoint'],
+                  ['stt_ms', 'STT'],
+                  ['router_ms', 'Router'],
+                  ['ai_ttft_ms', 'Model TTFT'],
+                  ['tool_ms', 'Tools'],
+                  ['tts_first_audio_ms', 'TTS Chunk'],
+                ].map(([key, label]) => {
+                  const stat = (voiceStatus as any).latency_percentiles?.[key];
+                  return (
+                    <div key={key} className="p-2 rounded bg-[#101827] border border-[#1c2942]">
+                      <div className="text-[10px] text-slate-400">{label}</div>
+                      <div className="text-slate-200 mt-0.5">
+                        {stat?.p50 != null ? `${stat.p50} / ${stat.p95}` : '—'}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {/* Voice Personality & Conversation Timing */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">

@@ -7,6 +7,7 @@ export type NavSection =
   | 'memory'
   | 'activity'
   | 'integrations'
+  | 'modules'
   | 'system'
   | 'settings';
 
@@ -300,6 +301,7 @@ export interface BudgetSummary {
   cutoff_reached: boolean;
   request_count: number;
   avg_request_cost_usd?: number;
+  cache_hit_rate_percent?: number;
   tokens?: {
     input: number;
     output: number;

@@ -5,12 +5,13 @@ from httpx import ASGITransport, AsyncClient
 
 from backend.api.main import app
 from backend.db.database import init_db
+from backend.security.credentials import get_or_create_api_token
 
 
 @pytest.mark.asyncio
 async def test_live_ollama_streaming_chat_and_persistence():
     init_db()
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8420", headers={"Authorization": f"Bearer {get_or_create_api_token()}"}) as client:
         # 1. Verify Ollama is connected and qwen3:4b is available
         health_res = await client.get("/api/health")
         assert health_res.status_code == 200

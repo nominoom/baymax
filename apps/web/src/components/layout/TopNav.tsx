@@ -125,6 +125,7 @@ export const TopNav: React.FC<TopNavProps> = ({
         icon: <Plug className="w-3.5 h-3.5" />,
         badge: pendingApprovalsCount > 0 ? pendingApprovalsCount : undefined,
       },
+      { id: 'modules', label: 'Modules', icon: <Box className="w-3.5 h-3.5" /> },
       { id: 'system', label: 'System', icon: <Cpu className="w-3.5 h-3.5" /> },
       {
         id: 'minecraft',

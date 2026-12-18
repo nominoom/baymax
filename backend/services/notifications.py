@@ -30,7 +30,7 @@ def _get_str_setting(db: Session, key: str, default: str) -> str:
         return default
 
 
-def is_in_quiet_hours(db: Session) -> bool:
+def is_in_quiet_hours(db: Session, now: Optional[datetime] = None) -> bool:
     if not _get_bool_setting(db, "notifications_quiet_hours_enabled", False):
         return False
 
@@ -39,7 +39,11 @@ def is_in_quiet_hours(db: Session) -> bool:
     try:
         sh, sm = [int(x) for x in start_str.split(":")]
         eh, em = [int(x) for x in end_str.split(":")]
-        now_local = datetime.now(ZoneInfo(settings.timezone))
+        tz = ZoneInfo(settings.timezone)
+        if now is not None:
+            now_local = now.astimezone(tz) if now.tzinfo else now.replace(tzinfo=tz)
+        else:
+            now_local = datetime.now(tz)
         now_mins = now_local.hour * 60 + now_local.minute
         start_mins = sh * 60 + sm
         end_mins = eh * 60 + em
@@ -59,6 +63,9 @@ def create_notification(
     source_type: Optional[str] = None,
     source_id: Optional[str] = None,
     db: Optional[Session] = None,
+    importance_score: int = 50,
+    spoken: bool = False,
+    batched_for_digest: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Create a persistent notification with 15-minute deduplication."""
     owns_session = False
@@ -93,6 +100,9 @@ def create_notification(
             dedupe_key=dedupe_key,
             source_type=source_type,
             source_id=source_id,
+            importance_score=int(importance_score),
+            spoken=bool(spoken),
+            batched_for_digest=bool(batched_for_digest),
         )
         db.add(item)
         db.commit()
@@ -118,5 +128,8 @@ def serialize_notification(n: NotificationItem) -> Dict[str, Any]:
         "dedupe_key": n.dedupe_key,
         "source_type": n.source_type,
         "source_id": n.source_id,
+        "importance_score": int(getattr(n, "importance_score", 50) or 50),
+        "spoken": bool(getattr(n, "spoken", False)),
+        "batched_for_digest": bool(getattr(n, "batched_for_digest", False)),
         "created_at": n.created_at.isoformat() if n.created_at else None,
     }

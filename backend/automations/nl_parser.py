@@ -28,6 +28,7 @@ TIME_PATTERN = re.compile(r"\b(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b", re.
 TIME_24_PATTERN = re.compile(r"\b(?:at\s+)(\d{1,2}):(\d{2})\b")
 EVERY_HOURS_PATTERN = re.compile(r"\bevery\s+(\d+)?\s*hours?\b|\bhourly\b", re.IGNORECASE)
 EVERY_MINS_PATTERN = re.compile(r"\bevery\s+(\d+)\s*minutes?\b", re.IGNORECASE)
+IN_RELATIVE_PATTERN = re.compile(r"\bin\s+(\d+)\s*(minutes?|mins?|hours?|hrs?)\b", re.IGNORECASE)
 
 
 class ProposedAutomation(BaseModel):
@@ -112,6 +113,32 @@ def parse_natural_language_automation(
     low = text.lower()
     action_text = _extract_action_description(text)
     routine_key = _infer_routine_key(text)
+
+    # 0. Relative one-off countdown reminders ("remind me in 20 minutes to check the oven")
+    m_rel = IN_RELATIVE_PATTERN.search(low)
+    if m_rel and "remind" in low:
+        qty = max(1, int(m_rel.group(1)))
+        unit = m_rel.group(2).lower()
+        delta = timedelta(hours=qty) if unit.startswith("h") else timedelta(minutes=qty)
+        run_dt = now_local + delta
+        msg_clean = re.sub(
+            r"^(?:hey\s+baymax[, ]*)?(?:please\s+)?remind\s+me\s+in\s+\d+\s*(?:minutes?|mins?|hours?|hrs?)\s*(?:to\s+)?",
+            "",
+            text,
+            flags=re.IGNORECASE,
+        ).strip(" .") or action_text
+        return ProposedAutomation(
+            detected=True,
+            name=f"Reminder: {msg_clean[:60]}",
+            description=f"Spoken reminder in {qty} {unit}: {msg_clean}",
+            routine_key="spoken_reminder",
+            schedule_type="once",
+            cron_expression="0 9 * * *",
+            run_at_iso=run_dt.isoformat(),
+            timezone=tz_name,
+            prompt_or_config={"message": msg_clean, "action": msg_clean},
+            natural_language_summary=f"In {qty} {unit} ({run_dt.strftime('%I:%M %p').lstrip('0')}), remind you to {msg_clean}.",
+        )
 
     # 1. Interval schedules ("every hour", "every 2 hours", "every 30 minutes")
     m_hrs = EVERY_HOURS_PATTERN.search(low)

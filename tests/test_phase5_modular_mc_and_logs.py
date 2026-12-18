@@ -8,6 +8,7 @@ from httpx import ASGITransport, AsyncClient
 
 from backend.api.main import app
 from backend.db.database import AppSetting, SessionLocal, init_db
+from backend.security.credentials import get_or_create_api_token
 from backend.services.minecraft_monitor import parse_minecraft_logs
 from backend.services.system_monitor import get_system_metrics
 
@@ -23,7 +24,7 @@ async def test_expanded_system_metrics_and_telemetry_payload():
     assert "net_download_kbps" in metrics
     assert isinstance(metrics.get("top_processes"), list)
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8420", headers={"Authorization": f"Bearer {get_or_create_api_token()}"}) as client:
         res = await client.get("/api/telemetry")
         assert res.status_code == 200
         data = res.json()
@@ -60,7 +61,7 @@ def test_minecraft_log_parser_and_events():
 @pytest.mark.asyncio
 async def test_minecraft_control_safeguards_and_command_permission():
     init_db()
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8420", headers={"Authorization": f"Bearer {get_or_create_api_token()}"}) as client:
         # Unconfirmed control must be denied with 403
         unconfirmed = await client.post(
             "/api/minecraft/control",
@@ -84,7 +85,7 @@ async def test_unified_logs_filtering_and_workspace_persistence():
         orig_ws_json = orig_ws.value_json if orig_ws else None
 
     try:
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8420", headers={"Authorization": f"Bearer {get_or_create_api_token()}"}) as client:
             logs_res = await client.get(
                 "/api/logs/unified",
                 params={"sources": "baymax_backend,system_monitoring", "severity": "all", "limit": 50},

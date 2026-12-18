@@ -746,8 +746,18 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ onApprovalUp
                           <Clock className="w-3 h-3" />
                           {formatExpiry(a.expires_at)}
                         </span>
+                        {typeof a.reason === 'string' &&
+                          a.reason.toLowerCase().includes('prompt-injection guard') && (
+                            <span className="text-[10px] px-2 py-0.5 rounded-full bg-red-500/20 border border-red-500/40 text-red-300 font-medium">
+                              Taint Escalated
+                            </span>
+                          )}
                       </div>
-                      {a.reason && <div className="text-xs text-zinc-300">{a.reason}</div>}
+                      {a.reason && (
+                        <div className="text-xs text-amber-200/90 bg-amber-500/10 border border-amber-500/25 rounded px-2.5 py-1.5">
+                          {a.reason}
+                        </div>
+                      )}
                       <pre className="text-[11px] text-zinc-400 bg-[#0b0d12] border border-[#1c2130] rounded-lg p-2 overflow-x-auto font-mono">
                         {JSON.stringify(a.parameters, null, 2)}
                       </pre>

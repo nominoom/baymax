@@ -17,6 +17,7 @@ from backend.agents.openai_agent import _build_agent_system_prompt, build_voice_
 from backend.ai.openai_client import has_openai_api_key  # noqa: E402
 from backend.api.main import app  # noqa: E402
 from backend.db.database import AgentTask, Conversation, SessionLocal, init_db  # noqa: E402
+from backend.security.credentials import get_or_create_api_token  # noqa: E402
 from backend.services.stt import stt_service  # noqa: E402
 from backend.services.tts.engines import KokoroTTSEngine  # noqa: E402
 from backend.services.tts.normalizer import PhraseStreamBuffer  # noqa: E402
@@ -24,7 +25,11 @@ from backend.services.tts.pipeline import tts_service  # noqa: E402
 from backend.services.voice import vad, wakeword  # noqa: E402
 from backend.services.voice.coordinator import VoiceCoordinator  # noqa: E402
 
-client = TestClient(app)
+client = TestClient(
+    app,
+    base_url="http://127.0.0.1:8420",
+    headers={"Authorization": f"Bearer {get_or_create_api_token()}"},
+)
 
 
 def _synth_16k(phrase: str, voice: str = "af_nova", speed: float = 1.04) -> np.ndarray:

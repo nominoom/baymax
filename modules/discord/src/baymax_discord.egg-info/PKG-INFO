@@ -1,0 +1,46 @@
+Metadata-Version: 2.4
+Name: baymax-discord
+Version: 0.1.0
+Summary: Standalone & Baymax plug-in Discord server-management bot (Moderation, AutoMod, Roles, Tickets, Leveling, Logging, Dashboard).
+Requires-Python: >=3.11
+Description-Content-Type: text/markdown
+Requires-Dist: discord.py>=2.6.0
+Requires-Dist: fastapi>=0.115.0
+Requires-Dist: uvicorn[standard]>=0.32.0
+Requires-Dist: pydantic>=2.9.0
+Requires-Dist: pydantic-settings>=2.6.0
+Requires-Dist: sqlalchemy[asyncio]>=2.0.36
+Requires-Dist: aiosqlite>=0.20.0
+Requires-Dist: alembic>=1.14.0
+Requires-Dist: httpx>=0.27.2
+Requires-Dist: keyring>=25.5.0
+Requires-Dist: pillow>=11.0.0
+Requires-Dist: python-dotenv>=1.0.1
+Provides-Extra: dev
+Requires-Dist: pytest>=8.3.3; extra == "dev"
+Requires-Dist: pytest-asyncio>=0.24.0; extra == "dev"
+Requires-Dist: ruff>=0.7.0; extra == "dev"
+
+# Baymax Discord Module (`baymax_discord`)
+
+Standalone and Baymax plug-in Discord server-management bot (Moderation, AutoMod, Anti-Raid, Roles, Tickets, Leveling, Welcome, Logging, Custom Commands, Notifiers, Dashboard).
+
+## Quick Start (Standalone)
+```powershell
+cd C:\Baymax\modules\discord
+python -m venv .venv
+.\.venv\Scripts\pip.exe install -e ".[dev]"
+copy .env.example .env
+# Edit .env and add DISCORD_BOT_TOKEN (see docs/discord_setup.md)
+.\.venv\Scripts\python.exe -m baymax_discord
+```
+
+Run in API-only standby mode (no Discord token required):
+```powershell
+.\.venv\Scripts\python.exe -m baymax_discord --api-only
+```
+
+## Run Tests
+```powershell
+.\.venv\Scripts\pytest.exe -v
+```

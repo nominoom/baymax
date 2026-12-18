@@ -1,6 +1,7 @@
 """OS Credential Store (Windows Credential Manager) & Secret Redaction for Baymax."""
 import json
 import re
+import secrets
 from typing import Any, Dict, Optional
 
 import keyring
@@ -8,6 +9,9 @@ import keyring
 from backend.core.config import logger
 
 KEYRING_SERVICE = "BaymaxPersonalAssistant"
+API_TOKEN_KEY = "baymax_local_api_token"
+
+_CACHED_API_TOKEN: Optional[str] = None
 
 SECRET_REDACT_PATTERN = re.compile(
     r"(Bearer\s+[A-Za-z0-9._~+/=-]+|sk-ant-[A-Za-z0-9._-]+|sk-(?:proj-)?[A-Za-z0-9._-]{16,}|ya29\.[A-Za-z0-9._-]+|1//[A-Za-z0-9._-]+|GOCSPX-[A-Za-z0-9._-]+)",
@@ -19,7 +23,34 @@ def redact_secrets(text: str) -> str:
     """Strip any accidental bearer tokens or OAuth secrets before logging or surfacing diagnostics."""
     if not text:
         return text
-    return SECRET_REDACT_PATTERN.sub("[REDACTED_CREDENTIAL]", text)
+    cleaned = SECRET_REDACT_PATTERN.sub("[REDACTED_CREDENTIAL]", text)
+    if _CACHED_API_TOKEN and _CACHED_API_TOKEN in cleaned:
+        cleaned = cleaned.replace(_CACHED_API_TOKEN, "[REDACTED_CREDENTIAL]")
+    return cleaned
+
+
+def get_or_create_api_token() -> str:
+    """Return the per-install 32-byte local API token, generating and storing it in Windows Credential Manager on first run."""
+    global _CACHED_API_TOKEN
+    if _CACHED_API_TOKEN:
+        return _CACHED_API_TOKEN
+
+    existing = get_secret(API_TOKEN_KEY)
+    if existing and existing.strip():
+        _CACHED_API_TOKEN = existing.strip()
+        return _CACHED_API_TOKEN
+
+    token = secrets.token_urlsafe(32)
+    if not store_secret(API_TOKEN_KEY, token):
+        logger.warning("OS credential store unavailable; using ephemeral in-memory local API token for this process.")
+    _CACHED_API_TOKEN = token
+    return token
+
+
+def clear_api_token_cache() -> None:
+    """Clear the in-process cached API token (primarily for tests or rotation)."""
+    global _CACHED_API_TOKEN
+    _CACHED_API_TOKEN = None
 
 
 def store_secret(key: str, secret_value: str) -> bool:

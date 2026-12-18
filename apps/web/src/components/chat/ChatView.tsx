@@ -805,9 +805,18 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   <span className="font-medium text-slate-100">
                     {appItem.tool_name} ({appItem.tool_id})
                   </span>
+                  {(appItem.taint_escalated ||
+                    (typeof appItem.reason === 'string' &&
+                      appItem.reason.toLowerCase().includes('prompt-injection guard'))) && (
+                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/20 border border-amber-500/40 text-amber-300 font-medium">
+                      Taint Escalated
+                    </span>
+                  )}
                 </div>
                 {appItem.reason && (
-                  <div className="text-[11px] text-slate-400">{appItem.reason}</div>
+                  <div className="text-[11px] text-amber-200/90 bg-amber-500/10 border border-amber-500/25 rounded px-2 py-1">
+                    {appItem.reason}
+                  </div>
                 )}
                 <pre className="text-[11px] font-mono text-slate-300 bg-[#05080f] rounded p-2 overflow-x-auto">
                   {JSON.stringify(appItem.parameters, null, 2)}

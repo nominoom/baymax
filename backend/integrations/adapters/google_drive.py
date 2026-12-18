@@ -166,3 +166,79 @@ async def rename_or_move_drive_file(params: Dict[str, Any]) -> Dict[str, Any]:
             raise RuntimeError(f"Drive update failed ({resp.status_code}): {redact_secrets(resp.text[:200])}")
         updated = resp.json()
     return {"updated": True, "id": updated.get("id"), "name": updated.get("name")}
+
+
+async def create_drive_document(params: Dict[str, Any]) -> Dict[str, Any]:
+    """Create a new Google Drive text/Google Doc file (requires drive.file scope)."""
+    token, _, _ = await get_valid_google_access_token("drive")
+    title = str(params["title"]).strip()
+    content = str(params.get("content") or "")
+    mime_type = str(params.get("mime_type") or "application/vnd.google-apps.document")
+
+    boundary = "baymax_drive_multipart_boundary"
+    import json as _json
+
+    meta_json = _json.dumps({"name": title, "mimeType": mime_type})
+    body = (
+        f"--{boundary}\r\n"
+        "Content-Type: application/json; charset=UTF-8\r\n\r\n"
+        f"{meta_json}\r\n"
+        f"--{boundary}\r\n"
+        "Content-Type: text/plain; charset=UTF-8\r\n\r\n"
+        f"{content}\r\n"
+        f"--{boundary}--"
+    ).encode("utf-8")
+
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": f"multipart/related; boundary={boundary}",
+    }
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        resp = await client.post(
+            "https://www.googleapis.com/upload/drive/v3/files",
+            headers=headers,
+            params={"uploadType": "multipart", "fields": "id,name,webViewLink"},
+            content=body,
+        )
+        if resp.status_code not in (200, 201):
+            raise RuntimeError(f"Drive create failed ({resp.status_code}): {redact_secrets(resp.text[:200])}")
+        created = resp.json()
+    return {
+        "created": True,
+        "file_id": created.get("id"),
+        "id": created.get("id"),
+        "name": created.get("name"),
+        "web_view_link": created.get("webViewLink"),
+    }
+
+
+async def append_to_drive_document(params: Dict[str, Any]) -> Dict[str, Any]:
+    """Read existing Drive document text and append new content via media update."""
+    file_id = str(params["file_id"]).strip()
+    append_text = str(params["content"])
+    existing = await read_drive_document(file_id, max_chars=40000)
+    prev_text = str(existing.get("content_untrusted") or "")
+    combined = f"{prev_text.rstrip()}\n\n{append_text}" if prev_text.strip() else append_text
+
+    token, _, _ = await get_valid_google_access_token("drive")
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "text/plain; charset=UTF-8",
+    }
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        resp = await client.patch(
+            f"https://www.googleapis.com/upload/drive/v3/files/{file_id}",
+            headers=headers,
+            params={"uploadType": "media", "fields": "id,name,webViewLink"},
+            content=combined.encode("utf-8"),
+        )
+        if resp.status_code != 200:
+            raise RuntimeError(f"Drive append failed ({resp.status_code}): {redact_secrets(resp.text[:200])}")
+        updated = resp.json()
+    return {
+        "appended": True,
+        "file_id": updated.get("id"),
+        "id": updated.get("id"),
+        "name": updated.get("name"),
+        "bytes_written": len(combined.encode("utf-8")),
+    }

@@ -43,6 +43,95 @@ DEFAULT_STT_MODEL = "distil-small.en"
 DEFAULT_STT_PROMPT = (
     "Baymax, Hey Baymax, Minecraft server, TPS, MSPT, RCON, JVM, Canvas, Chrome, PowerShell."
 )
+_DYNAMIC_PROMPT_TTL_S = 3600.0
+
+
+def build_dynamic_stt_prompt(db: Any = None, max_chars: int = 420) -> str:
+    """Build a dynamic Whisper initial_prompt from Canvas courses, cached calendar titles,
+    contacts, and project memories so domain names transcribe accurately."""
+    terms: list[str] = [
+        "Baymax",
+        "Hey Baymax",
+        "Minecraft",
+        "TPS",
+        "MSPT",
+        "RCON",
+        "Canvas",
+        "PowerShell",
+    ]
+    seen = {t.lower() for t in terms}
+
+    def _add(term: str) -> None:
+        clean = " ".join(str(term or "").split()).strip(" ,.;:")
+        if not clean or len(clean) < 2 or len(clean) > 48:
+            return
+        if clean.lower() not in seen:
+            seen.add(clean.lower())
+            terms.append(clean)
+
+    # 1. Cached Google Calendar event titles (no network call)
+    try:
+        from backend.agents.context import _CALENDAR_CTX_CACHE
+
+        for ev in (_CALENDAR_CTX_CACHE.get("events") or [])[:8]:
+            if isinstance(ev, dict):
+                _add(ev.get("summary") or "")
+                for att in (ev.get("attendees") or [])[:3]:
+                    if isinstance(att, str) and "@" in att:
+                        _add(att.split("@", 1)[0].replace(".", " "))
+    except Exception:
+        pass
+
+    # 2. Canvas course names + project/academic memories from SQLite
+    own_session = False
+    try:
+        if db is None:
+            from backend.db.database import SessionLocal
+
+            db = SessionLocal()
+            own_session = True
+        import json as _json
+        from backend.db.database import IntegrationSnapshot, MemoryRecord
+
+        snap = (
+            db.query(IntegrationSnapshot)
+            .filter(IntegrationSnapshot.id == "canvas_lms:academic_overview")
+            .first()
+        )
+        if snap and snap.payload_json:
+            payload = _json.loads(snap.payload_json)
+            raw_courses = payload.get("courses") or []
+            courses = list(raw_courses.values()) if isinstance(raw_courses, dict) else list(raw_courses)
+            for c in courses[:8]:
+                if isinstance(c, dict):
+                    _add(c.get("course_code") or "")
+                    _add(c.get("name") or "")
+
+        mems = (
+            db.query(MemoryRecord)
+            .filter(
+                MemoryRecord.approved == True,
+                MemoryRecord.superseded_by.is_(None),
+                MemoryRecord.category.in_(["projects", "academic", "technical"]),
+            )
+            .order_by(MemoryRecord.importance.desc())
+            .limit(8)
+            .all()
+        )
+        for m in mems:
+            snippet = (m.content or "").split(".")[0][:42]
+            _add(snippet)
+    except Exception:
+        pass
+    finally:
+        if own_session and db is not None:
+            try:
+                db.close()
+            except Exception:
+                pass
+
+    prompt = ", ".join(terms)
+    return prompt[:max_chars].rstrip(", ") + "."
 
 
 def _normalize_quiet_pcm(audio_np: np.ndarray) -> np.ndarray:
@@ -103,6 +192,19 @@ class LocalWhisperSTT:
         self._loaded_model_size: Optional[str] = None
         self._locks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = weakref.WeakKeyDictionary()
         self._last_error: Optional[str] = None
+        self._dynamic_prompt: str = DEFAULT_STT_PROMPT
+        self._dynamic_prompt_ts: float = 0.0
+
+    def get_initial_prompt(self, db: Any = None, force_refresh: bool = False) -> str:
+        """Return hourly-refreshed dynamic Whisper initial_prompt."""
+        now = time.monotonic()
+        if force_refresh or self._dynamic_prompt_ts <= 0.0 or (now - self._dynamic_prompt_ts) >= _DYNAMIC_PROMPT_TTL_S:
+            try:
+                self._dynamic_prompt = build_dynamic_stt_prompt(db=db)
+                self._dynamic_prompt_ts = now
+            except Exception:
+                self._dynamic_prompt = DEFAULT_STT_PROMPT
+        return self._dynamic_prompt
 
     def _get_lock(self) -> asyncio.Lock:
         loop = asyncio.get_running_loop()
@@ -204,7 +306,7 @@ class LocalWhisperSTT:
             "condition_on_previous_text": False,
             "no_speech_threshold": 0.55,
             "compression_ratio_threshold": 2.2,
-            "initial_prompt": DEFAULT_STT_PROMPT,
+            "initial_prompt": self.get_initial_prompt(),
         }
         if use_vad and self._can_use_vad():
             kwargs["vad_filter"] = True

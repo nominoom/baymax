@@ -16,10 +16,15 @@ if str(ROOT) not in sys.path:
 
 from backend.api.main import app  # noqa: E402
 from backend.db.database import SessionLocal, init_db  # noqa: E402
+from backend.security.credentials import get_or_create_api_token  # noqa: E402
 from backend.run_server import _acquire_single_instance_mutex, _is_port_in_use  # noqa: E402
 from backend.services import startup_manager as sm  # noqa: E402
 
-client = TestClient(app)
+client = TestClient(
+    app,
+    base_url="http://127.0.0.1:8420",
+    headers={"Authorization": f"Bearer {get_or_create_api_token()}"},
+)
 
 
 def test_environment_inspection_preserves_existing_minecraft_installation():

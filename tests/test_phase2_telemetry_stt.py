@@ -11,6 +11,7 @@ from httpx import ASGITransport, AsyncClient
 
 from backend.api.main import app
 from backend.db.database import init_db
+from backend.security.credentials import get_or_create_api_token
 
 
 def _synthesize_test_wav(phrase: str, out_path: Path) -> bool:
@@ -34,7 +35,7 @@ def _synthesize_test_wav(phrase: str, out_path: Path) -> bool:
 @pytest.mark.asyncio
 async def test_telemetry_endpoint_structure_and_real_metrics():
     init_db()
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8420", headers={"Authorization": f"Bearer {get_or_create_api_token()}"}) as client:
         res = await client.get("/api/telemetry")
         assert res.status_code == 200
         data = res.json()
@@ -57,7 +58,7 @@ async def test_telemetry_endpoint_structure_and_real_metrics():
 @pytest.mark.asyncio
 async def test_live_inference_ttft_and_token_speed_telemetry():
     init_db()
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8420", headers={"Authorization": f"Bearer {get_or_create_api_token()}"}) as client:
         conv_res = await client.post("/api/conversations", json={"title": "Phase 02 Telemetry Check", "model": "qwen3:4b"})
         assert conv_res.status_code == 200
         conv_id = conv_res.json()["id"]
@@ -95,7 +96,7 @@ async def test_live_inference_ttft_and_token_speed_telemetry():
 @pytest.mark.asyncio
 async def test_stt_status_disabled_guard_and_live_whisper_transcription():
     init_db()
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8420", headers={"Authorization": f"Bearer {get_or_create_api_token()}"}) as client:
         status_res = await client.get("/api/stt/status")
         assert status_res.status_code == 200
         assert status_res.json()["available"] is True

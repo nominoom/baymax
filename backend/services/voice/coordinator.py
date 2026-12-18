@@ -9,6 +9,7 @@ import os
 import re
 import time
 import uuid
+from datetime import timedelta, timezone
 from typing import Any, Deque, Dict, List, Optional, Set
 
 import httpx
@@ -26,6 +27,15 @@ from backend.services.voice.capture import (
     MicrophoneCaptureLoop,
     is_interactive_windows_session,
     list_input_devices,
+)
+from backend.services.voice.fast_voice import (
+    AckBank,
+    HeadlessTTSStreamer,
+    RollingLatencyTracker,
+    compute_adaptive_silence_s,
+    is_destructive_approval,
+    parse_voice_approval_decision,
+    summarize_approval_for_voice,
 )
 from backend.services.voice.vad import (
     LocalVoiceActivityDetector,
@@ -91,6 +101,7 @@ class VoiceCoordinator:
             "voice_wake_model_path": "",
             "voice_response_detail": "brief",
             "voice_speech_style": "natural",
+            "voice_allow_destructive_approvals": False,
             "stt_enabled": True,
             "stt_model_size": "distil-small.en",
         }
@@ -108,15 +119,24 @@ class VoiceCoordinator:
         # Developer diagnostics: latency & wake calibration telemetry
         self.latency_metrics: Dict[str, Optional[float]] = {
             "wake_detect_ms": None,
+            "endpointing_ms": 520.0,
             "vad_end_ms": 520.0,
             "stt_ms": None,
+            "router_ms": None,
             "ai_ttft_ms": None,
             "tool_ms": None,
             "tts_first_audio_ms": None,
+            "time_to_first_audio_ms": None,
             "audio_buffer_ms": 20.0,
             "barge_in_latency_ms": None,
             "last_e2e_ms": None,
         }
+        self._latency_tracker = RollingLatencyTracker(maxlen=50)
+        self._ack_bank = AckBank()
+        self._headless_streamer: Optional[HeadlessTTSStreamer] = None
+        self._pending_voice_approval: Optional[Dict[str, Any]] = None
+        self._active_reminder: Optional[Dict[str, Any]] = None
+        self._turn_first_audio_recorded: bool = False
         self._ambient_noise_rms: float = 0.005
         self._peak_speech_rms: float = 0.0
         self._playback_noise_floor: float = 0.015
@@ -171,6 +191,16 @@ class VoiceCoordinator:
         if self._process_lock is None:
             self._process_lock = asyncio.Lock()
         self.reload_from_db()
+        if self._loop and self._loop.is_running():
+            asyncio.create_task(self._warm_ack_bank())
+
+    async def _warm_ack_bank(self) -> None:
+        try:
+            with SessionLocal() as db:
+                cfg = tts_service.read_config(db)
+            await self._ack_bank.warm_cache(cfg)
+        except Exception as exc:
+            logger.debug(f"Ack bank warmup skipped: {exc}")
 
     def reload_from_db(self) -> None:
         with SessionLocal() as db:
@@ -306,6 +336,8 @@ class VoiceCoordinator:
             "connected_ui_clients": len(self._ui_clients),
             "worker_connected": self._worker_ws is not None,
             "latency_metrics": dict(self.latency_metrics),
+            "latency_percentiles": self._latency_tracker.summary(),
+            "pending_voice_approval": self._pending_voice_approval,
             "calibration": {
                 "ambient_noise_rms": round(self._ambient_noise_rms, 4),
                 "peak_speech_rms": round(self._peak_speech_rms, 4),
@@ -427,7 +459,11 @@ class VoiceCoordinator:
 
             elapsed = now - self._state_entered_ts
             total_samples = sum(len(c) for c in self._utterance_chunks)
-            end_silence_s = max(0.30, min(1.50, int(self.cfg.get("voice_end_silence_ms") or 520) / 1000.0))
+            end_silence_s = compute_adaptive_silence_s(
+                int(self.cfg.get("voice_end_silence_ms") or 520),
+                self._utterance_speech_ms,
+            )
+            self.latency_metrics["endpointing_ms"] = round(end_silence_s * 1000.0, 1)
             min_speech_ms = 220 if self.state == "followup" else 140
 
             # Max single utterance safeguard (18s)
@@ -581,7 +617,10 @@ class VoiceCoordinator:
                 model_size = str(self.cfg.get("stt_model_size") or "distil-small.en")
                 t_stt0 = time.perf_counter()
                 res = await stt_service.transcribe_pcm_float32(audio_16k, model_size=model_size, use_vad=False)
-                self.latency_metrics["stt_ms"] = round((time.perf_counter() - t_stt0) * 1000.0, 1)
+                stt_ms = round((time.perf_counter() - t_stt0) * 1000.0, 1)
+                self.latency_metrics["stt_ms"] = stt_ms
+                self._latency_tracker.record("stt_ms", stt_ms)
+                self._latency_tracker.record("endpointing_ms", self.latency_metrics.get("endpointing_ms"))
                 raw_text = (res.get("text") or "").strip()
                 self.stt_active = False
 
@@ -652,6 +691,181 @@ class VoiceCoordinator:
                     await self.broadcast_status()
                     return
 
+                # Voice confirmation for pending non-sensitive memory candidates ("yes, remember that")
+                if re.match(
+                    r"^(?:yes|yeah|yep|sure|okay|ok)[,\s]+(?:please\s+)?(?:remember\s+that|save\s+that(?:\s+memory)?|confirm\s+memory)[\s!.,?]*$",
+                    cleaned,
+                    re.IGNORECASE,
+                ):
+                    from backend.db.database import MemoryRecord
+                    from backend.memory.manager import SENSITIVE_PATTERN, approve_memory_record
+
+                    confirmed_text = None
+                    with SessionLocal() as mem_db:
+                        q = mem_db.query(MemoryRecord).filter(
+                            MemoryRecord.approved == False,
+                            MemoryRecord.superseded_by.is_(None),
+                        )
+                        cand = None
+                        if self._active_conversation_id:
+                            cand = (
+                                q.filter(MemoryRecord.source_conversation_id == self._active_conversation_id)
+                                .order_by(MemoryRecord.created_at.desc())
+                                .first()
+                            )
+                        if cand is None:
+                            cand = q.order_by(MemoryRecord.created_at.desc()).first()
+                        if cand is not None:
+                            if cand.sensitivity == "sensitive" or SENSITIVE_PATTERN.search(cand.content or ""):
+                                confirmed_text = "That memory contains sensitive information, so please review and approve it in the Memory Inbox."
+                            else:
+                                approve_memory_record(mem_db, cand)
+                                confirmed_text = f"Okay, I've saved that to your memory: {cand.content[:120]}"
+                    if confirmed_text:
+                        self.last_transcript = cleaned
+                        await self.broadcast(
+                            {"type": "voice_transcript", "text": cleaned, "is_final": True, "source": "memory_confirm"}
+                        )
+                        await self.broadcast(
+                            {
+                                "type": "voice_response_done",
+                                "conversation_id": self._active_conversation_id,
+                                "text": confirmed_text,
+                            }
+                        )
+                        self.state = "standby"
+                        await self.broadcast_status()
+                        return
+
+                # Hands-free voice approval response when a Protected action is awaiting confirmation
+                if self._pending_voice_approval is not None:
+                    appr = self._pending_voice_approval
+                    self._pending_voice_approval = None
+                    decision = parse_voice_approval_decision(cleaned)
+                    approve_flag = decision == "approve"
+                    reply_msg = "Okay, cancelled."
+                    if self._app is not None:
+                        try:
+                            from backend.security.credentials import get_or_create_api_token
+
+                            transport = httpx.ASGITransport(app=self._app)
+                            async with httpx.AsyncClient(
+                                transport=transport,
+                                base_url="http://127.0.0.1:8420",
+                                headers={"Authorization": f"Bearer {get_or_create_api_token()}"},
+                                timeout=30.0,
+                            ) as client:
+                                resp = await client.post(
+                                    f"/api/tools/approvals/{appr['id']}/decide",
+                                    json={"approve": approve_flag},
+                                )
+                                if resp.status_code == 200:
+                                    data = resp.json()
+                                    if approve_flag:
+                                        reply_msg = (
+                                            (data.get("agent_resume") or {}).get("response")
+                                            or f"Approved and completed {appr.get('tool_name', 'action')}."
+                                        )
+                                else:
+                                    reply_msg = "That approval could not be completed. Please check the screen."
+                        except Exception as exc:
+                            logger.debug(f"Voice approval decide error: {exc}")
+                            reply_msg = "I could not process that approval. Please check the screen."
+                    await self.broadcast(
+                        {
+                            "type": "voice_response_done",
+                            "conversation_id": self._active_conversation_id,
+                            "text": reply_msg,
+                        }
+                    )
+                    if not any(meta.get("playback_capable") for meta in self._ui_clients.values()):
+                        await self._play_local_tts_headless(reply_msg)
+                    await self._after_response_enter_followup()
+                    return
+
+                # Active reminder follow-up: "snooze [N minutes]" or "done" / "got it"
+                if self._active_reminder is not None:
+                    rem_reply = await self._handle_active_reminder_voice_reply(cleaned)
+                    if rem_reply is not None:
+                        await self.broadcast(
+                            {
+                                "type": "voice_response_done",
+                                "conversation_id": self._active_conversation_id,
+                                "text": rem_reply,
+                            }
+                        )
+                        if not any(meta.get("playback_capable") for meta in self._ui_clients.values()):
+                            await self._play_local_tts_headless(rem_reply)
+                        await self._after_response_enter_followup()
+                        return
+
+                # Voice feedback commands: "that was wrong" / "good answer"
+                if re.match(
+                    r"^(?:that\s+was\s+wrong|wrong\s+answer|bad\s+answer|good\s+answer|nice\s+answer|great\s+answer)[\s!.,?]*$",
+                    cleaned,
+                    re.IGNORECASE,
+                ):
+                    is_good = bool(re.match(r"^(?:good|nice|great)", cleaned, re.IGNORECASE))
+                    from backend.db.database import FeedbackEntry, Message
+
+                    with SessionLocal() as db:
+                        last_msg = (
+                            db.query(Message)
+                            .filter(
+                                Message.conversation_id == self._active_conversation_id,
+                                Message.role == "assistant",
+                            )
+                            .order_by(Message.created_at.desc())
+                            .first()
+                            if self._active_conversation_id
+                            else None
+                        )
+                        db.add(
+                            FeedbackEntry(
+                                message_id=last_msg.id if last_msg else None,
+                                conversation_id=self._active_conversation_id,
+                                rating="up" if is_good else "down",
+                                tags_json=json.dumps(["voice_feedback"]),
+                                response_text=last_msg.content if last_msg else self._playback_text,
+                                trace_json=getattr(last_msg, "trace_json", None) if last_msg else None,
+                            )
+                        )
+                        db.commit()
+                    fb_reply = "Thanks for the feedback." if is_good else "Got it — I logged that response for review."
+                    await self.broadcast(
+                        {
+                            "type": "voice_response_done",
+                            "conversation_id": self._active_conversation_id,
+                            "text": fb_reply,
+                        }
+                    )
+                    if not any(meta.get("playback_capable") for meta in self._ui_clients.values()):
+                        await self._play_local_tts_headless(fb_reply)
+                    await self._after_response_enter_followup()
+                    return
+
+                # Proactive summary voice command: "what did I miss?"
+                if re.search(
+                    r"\b(what\s+did\s+i\s+miss|catch\s+me\s+up|any\s+missed\s+notifications|unread\s+notifications)\b",
+                    cleaned,
+                    re.IGNORECASE,
+                ):
+                    from backend.services.proactive_speech import build_what_did_i_miss_summary
+
+                    with SessionLocal() as db:
+                        missed_summary = build_what_did_i_miss_summary(db)
+                    await self.broadcast(
+                        {
+                            "type": "voice_response_done",
+                            "conversation_id": self._active_conversation_id,
+                            "text": missed_summary,
+                        }
+                    )
+                    if not any(meta.get("playback_capable") for meta in self._ui_clients.values()):
+                        await self._play_local_tts_headless(missed_summary)
+                    await self._after_response_enter_followup()
+                    return
+
                 await self.execute_voice_turn(cleaned, source=("followup" if is_followup else trigger_source))
             except Exception as exc:
                 self.stt_active = False
@@ -660,6 +874,58 @@ class VoiceCoordinator:
                 logger.error(f"Voice utterance processing error: {exc}")
                 await self.broadcast({"type": "voice_error", "error": self.last_error})
                 await self.broadcast_status()
+
+    def set_active_reminder(self, title: str, message: str) -> None:
+        self._active_reminder = {
+            "title": title,
+            "message": message,
+            "set_at": time.monotonic(),
+        }
+
+    async def _handle_active_reminder_voice_reply(self, transcript: str) -> Optional[str]:
+        rem = self._active_reminder
+        if rem is None:
+            return None
+        # Expire active reminder context after 5 minutes
+        if (time.monotonic() - float(rem.get("set_at", 0))) > 300.0:
+            self._active_reminder = None
+            return None
+
+        low = " ".join((transcript or "").strip().lower().split())
+        if re.match(r"^(?:done|got it|okay done|dismiss|thank you|thanks|all set)[\s!.,?]*$", low):
+            self._active_reminder = None
+            return f"Marked '{rem['title']}' as done."
+
+        m_snooze = re.search(r"\bsnooze(?:\s+(?:for\s+)?(\d+)\s*(?:minutes?|mins?))?\b", low)
+        if m_snooze:
+            mins = max(1, min(180, int(m_snooze.group(1) or 10)))
+            self._active_reminder = None
+            try:
+                from backend.automations.scheduler import baymax_scheduler
+                from backend.db.database import ScheduledTask
+
+                run_dt = utc_now() + timedelta(minutes=mins)
+                with SessionLocal() as db:
+                    task = ScheduledTask(
+                        name=f"Snoozed: {rem['title'][:60]}",
+                        description=f"Snoozed reminder: {rem['message']}",
+                        task_type="routine",
+                        routine_key="spoken_reminder",
+                        schedule_type="once",
+                        run_at=run_dt,
+                        cron_expression="0 9 * * *",
+                        timezone=settings.timezone,
+                        prompt_or_config=json.dumps({"message": rem["message"]}),
+                        approval_status="approved",
+                        enabled=True,
+                    )
+                    db.add(task)
+                    db.commit()
+                baymax_scheduler.reload_jobs_from_db()
+            except Exception as exc:
+                logger.debug(f"Snooze scheduling failed: {exc}")
+            return f"Snoozed '{rem['title']}' for {mins} minutes."
+        return None
 
     def _enter_standby_or_resume_followup(self, was_followup: bool) -> None:
         if was_followup and bool(self.cfg.get("voice_continuous_mode", True)) and time.monotonic() < self._followup_deadline_ts:
@@ -704,6 +970,44 @@ class VoiceCoordinator:
                 with SessionLocal() as db:
                     if not model:
                         model = str(_get_app_setting(db, "selected_model", settings.default_model))
+
+                    # Auto-rotate idle voice conversations after N hours, carrying a summary forward
+                    if conv_id and not self._preferred_conversation_id:
+                        existing_conv = db.query(Conversation).filter(Conversation.id == conv_id).first()
+                        if existing_conv and existing_conv.updated_at:
+                            rotate_hours = float(_get_app_setting(db, "voice_conversation_rotate_hours", 4) or 4)
+                            if rotate_hours > 0:
+                                last_dt = existing_conv.updated_at
+                                if last_dt.tzinfo is None:
+                                    last_dt = last_dt.replace(tzinfo=timezone.utc)
+                                if (utc_now() - last_dt) >= timedelta(hours=rotate_hours):
+                                    from backend.agents.conversation_memory import (
+                                        maybe_update_conversation_summary,
+                                        sync_conversation_fts,
+                                    )
+                                    await maybe_update_conversation_summary(db, existing_conv, force=True)
+                                    db.refresh(existing_conv)
+                                    carried = (existing_conv.summary or "").strip()
+                                    new_conv = Conversation(
+                                        title=clean[:56] + ("..." if len(clean) > 56 else ""),
+                                        model=model,
+                                        summary=(
+                                            f"Carried over from previous voice session ({existing_conv.title}):\n{carried}"
+                                            if carried
+                                            else None
+                                        ),
+                                        summary_updated_at=utc_now() if carried else None,
+                                    )
+                                    db.add(new_conv)
+                                    db.commit()
+                                    db.refresh(new_conv)
+                                    if carried:
+                                        sync_conversation_fts(db, new_conv)
+                                        db.commit()
+                                    conv_id = new_conv.id
+                        elif existing_conv is None:
+                            conv_id = None
+
                     if not conv_id:
                         conv = Conversation(title=clean[:56] + ("..." if len(clean) > 56 else ""), model=model)
                         db.add(conv)
@@ -725,65 +1029,155 @@ class VoiceCoordinator:
 
                 turn_t0 = time.perf_counter()
                 first_tok_logged = False
+                self._turn_first_audio_recorded = False
+                ack_played = False
                 tool_started_t: Optional[float] = None
                 total_tool_ms = 0.0
-                transport = httpx.ASGITransport(app=self._app)
-                async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8420", timeout=120.0) as client:
-                    async with client.stream(
-                        "POST",
-                        f"/api/conversations/{conv_id}/messages/stream",
-                        json={"content": clean, "model": model, "think": False, "voice_mode": True},
-                    ) as resp:
-                        if resp.status_code >= 400:
-                            body = await resp.aread()
-                            raise RuntimeError(f"Chat turn error ({resp.status_code}): {body.decode('utf-8', 'ignore')[:200]}")
+                voice_approval_pending: Optional[Dict[str, Any]] = None
 
-                        async for line in resp.aiter_lines():
-                            if not line or not line.startswith("data:"):
-                                continue
-                            raw_ev = line[5:].strip()
-                            try:
-                                ev = json.loads(raw_ev)
-                            except Exception:
-                                continue
-                            etype = ev.get("type")
-                            if etype == "token":
-                                if not first_tok_logged:
-                                    first_tok_logged = True
-                                    self.latency_metrics["ai_ttft_ms"] = round((time.perf_counter() - turn_t0) * 1000.0, 1)
-                                    if self._speech_end_perf is not None:
-                                        self.latency_metrics["last_e2e_ms"] = round((time.perf_counter() - self._speech_end_perf) * 1000.0, 1)
-                                delta = str(ev.get("delta") or "")
-                                full_response += delta
-                                self._playback_text = full_response
-                                await self.broadcast({"type": "voice_response_delta", "conversation_id": conv_id, "delta": delta})
-                            elif etype == "tool_event":
-                                ev_obj = ev.get("event") or {}
-                                if ev_obj.get("status") == "running" and tool_started_t is None:
-                                    tool_started_t = time.perf_counter()
-                                elif tool_started_t is not None:
-                                    total_tool_ms += (time.perf_counter() - tool_started_t) * 1000.0
-                                    tool_started_t = None
-                                    self.latency_metrics["tool_ms"] = round(total_tool_ms, 1)
-                                await self.broadcast({"type": "voice_tool_event", "event": ev_obj})
-                            elif etype == "tool_approval_required":
-                                await self.broadcast({"type": "voice_tool_approval", "approval": ev.get("approval")})
-                            elif etype == "done" and isinstance(ev.get("message"), dict):
-                                full_response = str(ev["message"].get("content") or full_response)
-                                self._playback_text = full_response
-                                await self.broadcast(
-                                    {
-                                        "type": "voice_response_done",
-                                        "conversation_id": conv_id,
-                                        "text": full_response,
-                                    }
-                                )
-                            elif etype == "error":
-                                raise RuntimeError(str(ev.get("error") or "Assistant inference error"))
-                            elif etype == "cancelled":
-                                self.state = "standby"
-                                await self.broadcast_status()
-                                return
+                with SessionLocal() as cfg_db:
+                    tts_cfg = tts_service.read_config(cfg_db)
+                has_ui_playback = any(meta.get("playback_capable") for meta in self._ui_clients.values())
+                should_speak = bool(tts_cfg.get("enabled", True)) and bool(tts_cfg.get("auto_speak", True))
+                headless_stream: Optional[HeadlessTTSStreamer] = None
+
+                def _record_first_audio_now() -> None:
+                    if not self._turn_first_audio_recorded:
+                        self._turn_first_audio_recorded = True
+                        if self._speech_end_perf is not None:
+                            ttfa = round((time.perf_counter() - self._speech_end_perf) * 1000.0, 1)
+                            self.latency_metrics["time_to_first_audio_ms"] = ttfa
+                            self._latency_tracker.record("time_to_first_audio_ms", ttfa)
+
+                async def _emit_ack(tool_id: Optional[str] = None) -> None:
+                    nonlocal ack_played
+                    if ack_played or first_tok_logged or not should_speak:
+                        return
+                    ack_played = True
+                    phrase = self._ack_bank.choose_phrase(tool_id=tool_id)
+                    if has_ui_playback:
+                        await self.broadcast({"type": "voice_ack", "text": phrase})
+                        return
+                    pcm_entry = await self._ack_bank.get_pcm(phrase, tts_cfg)
+                    if pcm_entry and not first_tok_logged:
+                        arr, sr = pcm_entry
+                        self._local_speaker_playing = True
+                        self._playback_active = True
+                        try:
+                            from backend.services.voice.fast_voice import _default_play_chunk_sync
+
+                            await asyncio.to_thread(
+                                _default_play_chunk_sync,
+                                arr,
+                                sr,
+                                lambda: (not self._playback_active) or first_tok_logged,
+                            )
+                        except Exception:
+                            pass
+
+                async def _ack_watchdog() -> None:
+                    try:
+                        await asyncio.sleep(0.70)
+                        if not first_tok_logged and not ack_played:
+                            await _emit_ack(None)
+                    except asyncio.CancelledError:
+                        pass
+
+                ack_task = asyncio.create_task(_ack_watchdog())
+
+                transport = httpx.ASGITransport(app=self._app)
+                from backend.security.credentials import get_or_create_api_token
+                auth_headers = {"Authorization": f"Bearer {get_or_create_api_token()}"}
+                router_ms = round((time.perf_counter() - turn_t0) * 1000.0, 1)
+                self.latency_metrics["router_ms"] = router_ms
+                self._latency_tracker.record("router_ms", router_ms)
+
+                try:
+                    async with httpx.AsyncClient(
+                        transport=transport,
+                        base_url="http://127.0.0.1:8420",
+                        headers=auth_headers,
+                        timeout=120.0,
+                    ) as client:
+                        async with client.stream(
+                            "POST",
+                            f"/api/conversations/{conv_id}/messages/stream",
+                            json={"content": clean, "model": model, "think": False, "voice_mode": True},
+                        ) as resp:
+                            if resp.status_code >= 400:
+                                body = await resp.aread()
+                                raise RuntimeError(f"Chat turn error ({resp.status_code}): {body.decode('utf-8', 'ignore')[:200]}")
+
+                            async for line in resp.aiter_lines():
+                                if not line or not line.startswith("data:"):
+                                    continue
+                                raw_ev = line[5:].strip()
+                                try:
+                                    ev = json.loads(raw_ev)
+                                except Exception:
+                                    continue
+                                etype = ev.get("type")
+                                if etype == "token":
+                                    if not first_tok_logged:
+                                        first_tok_logged = True
+                                        if not ack_task.done():
+                                            ack_task.cancel()
+                                        ttft = round((time.perf_counter() - turn_t0) * 1000.0, 1)
+                                        self.latency_metrics["ai_ttft_ms"] = ttft
+                                        self._latency_tracker.record("ai_ttft_ms", ttft)
+                                        if self._speech_end_perf is not None:
+                                            self.latency_metrics["last_e2e_ms"] = round((time.perf_counter() - self._speech_end_perf) * 1000.0, 1)
+                                        if not has_ui_playback and should_speak:
+                                            self.state = "speaking"
+                                            self._playback_active = True
+                                            self._local_speaker_playing = True
+                                            headless_stream = HeadlessTTSStreamer(
+                                                cfg=tts_cfg,
+                                                utterance_id=f"headless_{int(time.time() * 1000)}",
+                                                on_first_audio=_record_first_audio_now,
+                                            )
+                                            self._headless_streamer = headless_stream
+                                            headless_stream.start()
+                                    delta = str(ev.get("delta") or "")
+                                    full_response += delta
+                                    self._playback_text = full_response
+                                    if headless_stream is not None:
+                                        await headless_stream.append_token(delta)
+                                    await self.broadcast({"type": "voice_response_delta", "conversation_id": conv_id, "delta": delta})
+                                elif etype == "tool_event":
+                                    ev_obj = ev.get("event") or {}
+                                    if ev_obj.get("status") == "running" and tool_started_t is None:
+                                        tool_started_t = time.perf_counter()
+                                        if not first_tok_logged and not ack_played:
+                                            asyncio.create_task(_emit_ack(ev_obj.get("tool_id")))
+                                    elif tool_started_t is not None:
+                                        total_tool_ms += (time.perf_counter() - tool_started_t) * 1000.0
+                                        tool_started_t = None
+                                        self.latency_metrics["tool_ms"] = round(total_tool_ms, 1)
+                                        self._latency_tracker.record("tool_ms", round(total_tool_ms, 1))
+                                    await self.broadcast({"type": "voice_tool_event", "event": ev_obj})
+                                elif etype == "tool_approval_required":
+                                    voice_approval_pending = ev.get("approval")
+                                    await self.broadcast({"type": "voice_tool_approval", "approval": voice_approval_pending})
+                                elif etype == "done" and isinstance(ev.get("message"), dict):
+                                    full_response = str(ev["message"].get("content") or full_response)
+                                    self._playback_text = full_response
+                                    await self.broadcast(
+                                        {
+                                            "type": "voice_response_done",
+                                            "conversation_id": conv_id,
+                                            "text": full_response,
+                                        }
+                                    )
+                                elif etype == "error":
+                                    raise RuntimeError(str(ev.get("error") or "Assistant inference error"))
+                                elif etype == "cancelled":
+                                    self.state = "standby"
+                                    await self.broadcast_status()
+                                    return
+                finally:
+                    if not ack_task.done():
+                        ack_task.cancel()
 
                 self._playback_text = full_response
                 self._streaming_turn = False
@@ -797,19 +1191,43 @@ class VoiceCoordinator:
                         related_conversation_id=conv_id,
                         db=db,
                     )
-                    tts_cfg = tts_service.read_config(db)
 
-                # If TTS is enabled & auto_speak is active, synchronize playback cleanly (with startup watchdog)
-                has_ui_playback = any(meta.get("playback_capable") for meta in self._ui_clients.values())
-                should_speak = bool(tts_cfg.get("enabled", True)) and bool(tts_cfg.get("auto_speak", True))
-                if full_response.strip() and should_speak:
+                # Handle hands-free voice approval prompt if a Protected action paused this turn
+                if voice_approval_pending:
+                    allow_destructive = bool(self.cfg.get("voice_allow_destructive_approvals", False))
+                    if is_destructive_approval(voice_approval_pending) and not allow_destructive:
+                        spoken_prompt = "That action is destructive and requires manual confirmation on screen."
+                        self._pending_voice_approval = None
+                    else:
+                        spoken_prompt = summarize_approval_for_voice(voice_approval_pending)
+                        self._pending_voice_approval = voice_approval_pending
+                    if headless_stream is not None:
+                        await headless_stream.finish()
+                        self._headless_streamer = None
+                        self._local_speaker_playing = False
+                    if should_speak and not has_ui_playback:
+                        await self._play_local_tts_headless(spoken_prompt)
+                    else:
+                        await self.broadcast({"type": "voice_approval_prompt", "text": spoken_prompt, "approval": voice_approval_pending})
+                    await self._after_response_enter_followup()
+                    return
+
+                # Finish headless streaming TTS or synchronize UI playback
+                if headless_stream is not None:
+                    try:
+                        await headless_stream.finish()
+                    finally:
+                        self._headless_streamer = None
+                        self._local_speaker_playing = False
+                        self._playback_active = False
+                        self._echo_cooldown_until_ts = time.monotonic() + 0.45
+                elif full_response.strip() and should_speak:
                     if has_ui_playback:
                         if not self._ui_playback_finished:
                             self.state = "speaking"
                             self._playback_active = True
                             self._playback_noise_floor = max(self._playback_noise_floor, 0.04)
                             await self.broadcast_status()
-                            # Wait up to 90s for UI playback, but abort wait if UI never confirms audio within 5s
                             wait_start = time.monotonic()
                             while self._playback_active and (time.monotonic() - wait_start) < 90.0:
                                 if not self._ui_playback_confirmed and (time.monotonic() - wait_start) >= 5.0:
@@ -837,7 +1255,7 @@ class VoiceCoordinator:
         self._active_turn_task = asyncio.create_task(_run_turn())
 
     async def _play_local_tts_headless(self, text: str) -> None:
-        """Speak response on host speakers when frontend UI is closed/headless so hands-free assistant keeps working."""
+        """Speak response on host speakers using the shared PhraseStreamBuffer streaming TTS pipeline."""
         try:
             with SessionLocal() as db:
                 cfg = tts_service.read_config(db)
@@ -849,26 +1267,26 @@ class VoiceCoordinator:
             self._playback_text = text
             await self.broadcast_status()
 
-            result = await tts_service.synthesize_one_shot(text, cfg)
-            arr = np.frombuffer(result.pcm16_bytes, dtype=np.int16).astype(np.float32) / 32768.0
-            if arr.size > 0 and self._playback_active:
-                import sounddevice as sd
+            def _on_first() -> None:
+                if not self._turn_first_audio_recorded and self._speech_end_perf is not None:
+                    self._turn_first_audio_recorded = True
+                    ttfa = round((time.perf_counter() - self._speech_end_perf) * 1000.0, 1)
+                    self.latency_metrics["time_to_first_audio_ms"] = ttfa
+                    self._latency_tracker.record("time_to_first_audio_ms", ttfa)
 
-                def _play_sync():
-                    sd.play(arr, samplerate=result.sample_rate or TARGET_SAMPLE_RATE, blocking=False)
-                    dur_s = len(arr) / float(result.sample_rate or TARGET_SAMPLE_RATE)
-                    start_t = time.monotonic()
-                    while (time.monotonic() - start_t) < dur_s:
-                        if not self._playback_active:
-                            sd.stop()
-                            break
-                        time.sleep(0.025)
-                    sd.stop()
-
-                await asyncio.to_thread(_play_sync)
+            streamer = HeadlessTTSStreamer(
+                cfg=cfg,
+                utterance_id=f"headless_once_{int(time.time() * 1000)}",
+                on_first_audio=_on_first,
+            )
+            self._headless_streamer = streamer
+            streamer.start()
+            await streamer.append_token(text)
+            await streamer.finish()
         except Exception as exc:
             logger.debug(f"Headless TTS playback skipped/error: {exc}")
         finally:
+            self._headless_streamer = None
             self._local_speaker_playing = False
             self._playback_active = False
             self._echo_cooldown_until_ts = time.monotonic() + 0.45
@@ -929,6 +1347,9 @@ class VoiceCoordinator:
         self._echo_cooldown_until_ts = time.monotonic() + (0.15 if capture_redirect else 0.45)
         self._barge_chunks.clear()
         self._barge_speech_ms = 0
+        if self._headless_streamer is not None:
+            self._headless_streamer.cancel(reason=reason)
+            self._headless_streamer = None
         if self._local_speaker_playing:
             try:
                 import sounddevice as sd
@@ -952,7 +1373,14 @@ class VoiceCoordinator:
         if self._active_conversation_id and self._app is not None:
             try:
                 transport = httpx.ASGITransport(app=self._app)
-                async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8420", timeout=5.0) as client:
+                from backend.security.credentials import get_or_create_api_token
+                auth_headers = {"Authorization": f"Bearer {get_or_create_api_token()}"}
+                async with httpx.AsyncClient(
+                    transport=transport,
+                    base_url="http://127.0.0.1:8420",
+                    headers=auth_headers,
+                    timeout=5.0,
+                ) as client:
                     # Uses /stop-speech so pending/protected computer AgentTasks remain intact
                     await client.post(f"/api/conversations/{self._active_conversation_id}/stop-speech")
             except Exception:
@@ -1023,6 +1451,13 @@ class VoiceCoordinator:
         if speaking:
             self._ui_playback_confirmed = True
             self._ui_playback_finished = False
+            if not self._turn_first_audio_recorded and self._speech_end_perf is not None:
+                self._turn_first_audio_recorded = True
+                ttfa = round((time.perf_counter() - self._speech_end_perf) * 1000.0, 1)
+                self.latency_metrics["time_to_first_audio_ms"] = ttfa
+                self._latency_tracker.record("time_to_first_audio_ms", ttfa)
+            if self.latency_metrics.get("tts_first_audio_ms") is not None:
+                self._latency_tracker.record("tts_first_audio_ms", self.latency_metrics["tts_first_audio_ms"])
         else:
             self._ui_playback_finished = True
         if text:

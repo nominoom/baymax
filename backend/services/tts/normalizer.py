@@ -40,13 +40,94 @@ _TERM_REPLACEMENTS: List[Tuple[re.Pattern[str], str]] = [
 ]
 
 _WIN_PATH_RE = re.compile(r"([A-Za-z]):\\([^\s,;\"'()<>]+)")
+_POSIX_PATH_RE = re.compile(r"(?<!\w)(/(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+)")
 _POSIX_ROUTE_RE = re.compile(r"(?<!\w)/(api/[A-Za-z0-9_./-]+)")
 _URL_RE = re.compile(r"https?://([^\s)>]+)")
+_ISO_DATE_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
+_US_DATE_RE = re.compile(r"\b(0?[1-9]|1[0-2])/(0?[1-9]|[12]\d|3[01])/(\d{4})\b")
+_TIME_12H_RE = re.compile(r"\b(1[0-2]|0?[1-9]):([0-5]\d)\s*(am|pm)\b", re.IGNORECASE)
+_TIME_24H_RE = re.compile(r"\b([01]?\d|2[0-3]):([0-5]\d)\b")
+_VERSION_RE = re.compile(r"\bv(\d+)\.(\d+)(?:\.(\d+))?\b", re.IGNORECASE)
+_HASH_NUM_RE = re.compile(r"#(\d+)\b")
+_COMMA_NUM_RE = re.compile(r"\b(\d{1,3}(?:,\d{3})+)\b")
 _CURRENCY_CENTS_RE = re.compile(r"\$(\d+)\.(\d{2})\b")
 _CURRENCY_WHOLE_RE = re.compile(r"\$(\d+(?:\.\d+)?)\b")
-_UNIT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(kHz|Hz|MB|GB|TB|ms|fps|%|°C)\b", re.IGNORECASE)
+_UNIT_RE = re.compile(
+    r"(\d+(?:\.\d+)?)\s*(kHz|Hz|KB|MB|GB|TB|Mbps|ms|fps|mph|km/h|km|mi|kg|lbs|lb|%|°C|°F)\b",
+    re.IGNORECASE,
+)
 _CODE_BLOCK_RE = re.compile(r"```[\s\S]*?```")
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+
+_MONTH_NAMES = [
+    "", "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+]
+
+
+def _ordinal_day(day: int) -> str:
+    if 11 <= (day % 100) <= 13:
+        return f"{day}th"
+    return f"{day}" + {1: "st", 2: "nd", 3: "rd"}.get(day % 10, "th")
+
+
+def _format_iso_date(match: re.Match[str]) -> str:
+    year, month, day = int(match.group(1)), int(match.group(2)), int(match.group(3))
+    if not (1 <= month <= 12 and 1 <= day <= 31):
+        return match.group(0)
+    return f"{_MONTH_NAMES[month]} {_ordinal_day(day)}, {year}"
+
+
+def _format_us_date(match: re.Match[str]) -> str:
+    month, day, year = int(match.group(1)), int(match.group(2)), int(match.group(3))
+    if not (1 <= month <= 12 and 1 <= day <= 31):
+        return match.group(0)
+    return f"{_MONTH_NAMES[month]} {_ordinal_day(day)}, {year}"
+
+
+def _format_time_12h(match: re.Match[str]) -> str:
+    hour = int(match.group(1))
+    minute = int(match.group(2))
+    ampm = match.group(3).upper()
+    if minute == 0:
+        return f"{hour} {ampm}"
+    if minute < 10:
+        return f"{hour} oh {minute} {ampm}"
+    return f"{hour} {minute} {ampm}"
+
+
+def _format_time_24h(match: re.Match[str]) -> str:
+    hour = int(match.group(1))
+    minute = int(match.group(2))
+    ampm = "AM" if hour < 12 else "PM"
+    h12 = hour % 12
+    if h12 == 0:
+        h12 = 12
+    if minute == 0:
+        return f"{h12} {ampm}"
+    if minute < 10:
+        return f"{h12} oh {minute} {ampm}"
+    return f"{h12} {minute} {ampm}"
+
+
+def _format_version(match: re.Match[str]) -> str:
+    parts = [match.group(1), match.group(2)]
+    if match.group(3) is not None:
+        parts.append(match.group(3))
+    return "version " + " point ".join(parts)
+
+
+def _format_posix_path(match: re.Match[str]) -> str:
+    full = match.group(1)
+    trail = ""
+    while full and full[-1] in ".?!":
+        trail = full[-1] + trail
+        full = full[:-1]
+    raw = full.strip("/")
+    parts = [p.replace("_", " ").replace(".", " dot ") for p in raw.split("/") if p]
+    if len(parts) > 3:
+        parts = [parts[0], *parts[-2:]]
+    return "slash " + " slash ".join(parts) + trail
 
 # Avoid splitting sentences on common abbreviations or decimals/extensions
 _NON_SPLIT_ENDINGS = (
@@ -77,24 +158,39 @@ def _format_unit(match: re.Match[str]) -> str:
     mapping = {
         "khz": "kilohertz",
         "hz": "hertz",
+        "kb": "kilobytes",
         "mb": "megabytes",
         "gb": "gigabytes",
         "tb": "terabytes",
+        "mbps": "megabits per second",
         "ms": "milliseconds",
         "fps": "frames per second",
+        "mph": "miles per hour",
+        "km/h": "kilometers per hour",
+        "km": "kilometers",
+        "mi": "miles",
+        "kg": "kilograms",
+        "lb": "pounds",
+        "lbs": "pounds",
         "%": "percent",
         "°c": "degrees Celsius",
+        "°f": "degrees Fahrenheit",
     }
     return f"{val} {mapping.get(unit, unit)}"
 
 
 def _format_win_path(match: re.Match[str]) -> str:
     drive = match.group(1).upper()
-    rest = match.group(2).strip("\\/")
+    raw = match.group(2)
+    trail = ""
+    while raw and raw[-1] in ".?!":
+        trail = raw[-1] + trail
+        raw = raw[:-1]
+    rest = raw.strip("\\/")
     parts = [p.replace("_", " ").replace(".", " dot ") for p in rest.split("\\") if p]
     if len(parts) > 3:
         parts = [parts[0], *parts[-2:]]
-    return f"{drive} drive " + " ".join(parts)
+    return f"{drive} drive " + " ".join(parts) + trail
 
 
 def _format_currency_cents(match: re.Match[str]) -> str:
@@ -120,8 +216,16 @@ def normalize_for_speech(text: str) -> str:
         lambda m: "slash " + m.group(1).replace("/", " slash ").replace("_", " "),
         out,
     )
+    out = _POSIX_PATH_RE.sub(_format_posix_path, out)
+    out = _ISO_DATE_RE.sub(_format_iso_date, out)
+    out = _US_DATE_RE.sub(_format_us_date, out)
+    out = _TIME_12H_RE.sub(_format_time_12h, out)
+    out = _TIME_24H_RE.sub(_format_time_24h, out)
+    out = _VERSION_RE.sub(_format_version, out)
+    out = _HASH_NUM_RE.sub(r"number \1", out)
     out = _CURRENCY_CENTS_RE.sub(_format_currency_cents, out)
     out = _CURRENCY_WHOLE_RE.sub(lambda m: f"{m.group(1)} dollars", out)
+    out = _COMMA_NUM_RE.sub(lambda m: m.group(1).replace(",", ""), out)
     out = _UNIT_RE.sub(_format_unit, out)
 
     for pattern, repl in _TERM_REPLACEMENTS:
