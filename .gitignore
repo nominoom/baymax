@@ -1,0 +1,39 @@
+# Python & virtual environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.coverage
+
+# Runtime state, SQLite databases, browser profiles, models, and logs
+data/
+logs/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite*
+*.pid
+*.log
+
+# Environment variables & local secrets
+.env
+.env.*
+*.key
+*.pem
+*secret*
+*credentials*.json
+client_secret*.json
+
+# Frontend dependencies & build artifacts
+apps/web/node_modules/
+apps/web/dist/
+apps/web/tsconfig.tsbuildinfo
+
+# OS / Editor junk
+.DS_Store
+Thumbs.db
+desktop.ini
+*.tmp
+*.bak
